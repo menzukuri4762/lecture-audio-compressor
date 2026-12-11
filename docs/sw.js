@@ -1,4 +1,4 @@
-const CACHE_NAME = 'lecture-audio-compressor-v11';
+const CACHE_NAME = 'lecture-audio-compressor-v12';
 const ASSETS = [
   './',
   './index.html',

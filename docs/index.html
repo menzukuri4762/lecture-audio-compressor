@@ -92,12 +92,13 @@
 
     .card {
       background: var(--card-bg);
-      backdrop-filter: blur(16px);
-      -webkit-backdrop-filter: blur(16px);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
       border: 1px solid var(--card-border);
       border-radius: 16px;
       padding: 16px;
-      box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25);
+      box-shadow: 0 6px 24px rgba(0, 0, 0, 0.22);
+      contain: layout style;
     }
 
     /* Drop / File Selector Zone */
@@ -107,7 +108,7 @@
       padding: 24px 16px;
       text-align: center;
       cursor: pointer;
-      transition: all 0.2s ease;
+      transition: border-color 0.15s ease, background-color 0.15s ease;
       background: rgba(15, 23, 42, 0.4);
       display: flex;
       flex-direction: column;
@@ -205,7 +206,7 @@
       font-weight: 600;
       text-align: center;
       cursor: pointer;
-      transition: all 0.2s ease;
+      transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
     }
 
     .pill-btn.active {
@@ -225,7 +226,7 @@
       cursor: pointer;
       flex: 1;
       text-align: center;
-      transition: all 0.2s ease;
+      transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.1s ease;
     }
 
     .btn-preset:hover {
@@ -316,7 +317,7 @@
       align-items: center;
       justify-content: center;
       gap: 8px;
-      transition: all 0.2s ease;
+      transition: transform 0.12s ease, opacity 0.15s ease;
     }
 
     .btn-main:disabled {
@@ -327,7 +328,6 @@
 
     .btn-main:active:not(:disabled) {
       transform: scale(0.98);
-      filter: brightness(0.95);
     }
 
     /* Progress & Status */
@@ -347,18 +347,17 @@
 
     .progress-bar-fill {
       height: 100%;
-      width: 0%;
-      background: linear-gradient(90deg, #3b82f6 0%, #60a5fa 50%, #3b82f6 100%);
-      background-size: 200% 100%;
+      width: 100%;
+      background: linear-gradient(90deg, #3b82f6 0%, #60a5fa 100%);
       border-radius: 999px;
-      transition: width 0.15s ease;
-      animation: progress-shimmer 2s infinite linear;
-      box-shadow: 0 0 10px rgba(59, 130, 246, 0.5);
+      transform-origin: left center;
+      transform: scaleX(0);
+      transition: transform 0.15s linear;
+      will-change: transform;
     }
 
-    @keyframes progress-shimmer {
-      0% { background-position: 200% 0; }
-      100% { background-position: -200% 0; }
+    .progress-bar-fill.error {
+      background: #ef4444;
     }
 
     .status-text {
@@ -385,7 +384,7 @@
       animation: spin 0.7s linear infinite;
       display: inline-block;
       flex-shrink: 0;
-      box-shadow: 0 0 8px rgba(56, 189, 248, 0.4);
+      will-change: transform;
     }
 
     @keyframes spin {
@@ -494,7 +493,7 @@
       font-weight: 600;
       padding: 5px 6px;
       cursor: pointer;
-      transition: all 0.2s ease;
+      transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
     }
 
     .btn-micro:hover {
@@ -600,7 +599,7 @@
       display: flex;
       align-items: center;
       gap: 6px;
-      transition: all 0.2s ease;
+      transition: background-color 0.15s ease, color 0.15s ease, transform 0.1s ease;
     }
 
     .btn-preview:hover {
@@ -703,7 +702,7 @@
       cursor: pointer;
       display: inline-flex;
       align-items: center;
-      transition: all 0.2s ease;
+      transition: background-color 0.15s ease, color 0.15s ease;
     }
     .btn-res-action:hover {
       background: rgba(59, 130, 246, 0.3);
@@ -729,8 +728,30 @@
     .btn-batch-all:active {
       transform: scale(0.98);
     }
+
+    /* Mobile GPU optimization: eliminate heavy backdrop blur and large shadows */
+    @media (pointer: coarse), (max-width: 768px) {
+      .card {
+        background: rgba(20, 27, 45, 0.94);
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.2);
+      }
+      .btn-main, .btn-download, .btn-batch-all {
+        box-shadow: none;
+      }
+      .range-highlight {
+        box-shadow: none;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .progress-bar-fill, .spinner, .slider, .slider:before {
+        transition: none;
+      }
+    }
   </style>
-  <script src="lame.min.js"></script>
+  <script src="lame.min.js" defer></script>
 </head>
 <body>
 
@@ -927,12 +948,23 @@
     let convertedFileName = '';
     let convertedResults = [];
     let lameJsSource = '';
+    let cachedWorkerUrl = null;
+    let lastProgressPct = -1;
+    let lastProgressText = '';
 
-    // Preload lamejs source for Web Worker
-    fetch('lame.min.js')
-      .then(r => r.text())
-      .then(t => { lameJsSource = t; })
-      .catch(err => console.warn('Worker script preload failed, fallback to main thread:', err));
+    // Idle preload lamejs source for Web Worker so initial page paint is never blocked
+    const preloadLameJs = () => {
+      if (lameJsSource) return;
+      fetch('lame.min.js')
+        .then(r => r.text())
+        .then(t => { lameJsSource = t; })
+        .catch(err => console.warn('Worker script preload failed, fallback to main thread:', err));
+    };
+    if ('requestIdleCallback' in window) {
+      requestIdleCallback(preloadLameJs, { timeout: 2000 });
+    } else {
+      setTimeout(preloadLameJs, 600);
+    }
 
     const fileInput = document.getElementById('fileInput');
     const dropZone = document.getElementById('dropZone');
@@ -1258,11 +1290,205 @@
       updateEstimate();
     }
 
+    function revokeConvertedResults() {
+      if (convertedResults && convertedResults.length > 0) {
+        for (const item of convertedResults) {
+          if (item && item.url) {
+            try { URL.revokeObjectURL(item.url); } catch (e) {}
+          }
+        }
+      }
+      convertedResults = [];
+      convertedBlob = null;
+      convertedFileName = '';
+    }
+
+    window.addEventListener('pagehide', () => {
+      revokeConvertedResults();
+      if (selectedFileBlobUrl) {
+        try { URL.revokeObjectURL(selectedFileBlobUrl); } catch (e) {}
+      }
+      if (cachedWorkerUrl) {
+        try { URL.revokeObjectURL(cachedWorkerUrl); } catch (e) {}
+        cachedWorkerUrl = null;
+      }
+    });
+
+    function updateProgressUI(pct, text, force = false) {
+      const clamped = Math.max(0, Math.min(100, Math.floor(pct)));
+      if (force || clamped !== lastProgressPct) {
+        lastProgressPct = clamped;
+        progressBar.style.transform = `scaleX(${clamped / 100})`;
+        percentLabel.textContent = clamped + '%';
+      }
+      if (text !== undefined && (force || text !== lastProgressText)) {
+        lastProgressText = text;
+        statusLabel.textContent = text;
+      }
+    }
+
+    function getOptimalWorkerCount(totalSamples) {
+      // Short audio (< 30s at 16kHz): single worker avoids startup overhead
+      if (totalSamples < 480000) return 1;
+
+      const cores = navigator.hardwareConcurrency || 4;
+      const devMem = navigator.deviceMemory || 0;
+      const isMobile = (navigator.userAgentData && navigator.userAgentData.mobile)
+        || /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)
+        || (window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+
+      if (isMobile) {
+        // Cap mobile concurrency to keep UI responsive and prevent thermal throttling / OOM
+        if (devMem >= 8) return Math.max(1, Math.min(cores, 3));
+        return Math.max(1, Math.min(cores, 2));
+      }
+      return Math.max(1, Math.min(cores, 4));
+    }
+
+    function getEncoderWorkerUrl() {
+      if (cachedWorkerUrl) return cachedWorkerUrl;
+      if (!lameJsSource) return null;
+
+      const workerScript = `
+        ${lameJsSource}
+        self.onmessage = function(e) {
+          const { workerIndex, pcmBuffer, sampleRate, kbps } = e.data;
+          const int16Data = new Int16Array(pcmBuffer);
+          const totalSamples = int16Data.length;
+          const mp3Encoder = new lamejs.Mp3Encoder(1, sampleRate, kbps);
+          const mp3Chunks = [];
+          let totalBytes = 0;
+
+          const chunkSize = 1152 * 16;
+          let offset = 0;
+          let lastReportTime = Date.now();
+
+          while (offset < totalSamples) {
+            const end = Math.min(offset + chunkSize, totalSamples);
+            const slice = int16Data.subarray(offset, end);
+            const mp3buf = mp3Encoder.encodeBuffer(slice);
+            if (mp3buf.length > 0) {
+              mp3Chunks.push(mp3buf);
+              totalBytes += mp3buf.length;
+            }
+            offset = end;
+
+            const now = Date.now();
+            if (now - lastReportTime > 200 || offset === totalSamples) {
+              self.postMessage({ type: 'progress', workerIndex: workerIndex, processed: offset });
+              lastReportTime = now;
+            }
+          }
+
+          const finalBuf = mp3Encoder.flush();
+          if (finalBuf.length > 0) {
+            mp3Chunks.push(finalBuf);
+            totalBytes += finalBuf.length;
+          }
+
+          // Merge into single contiguous Uint8Array and transfer zero-copy
+          const merged = new Uint8Array(totalBytes);
+          let pos = 0;
+          for (let i = 0; i < mp3Chunks.length; i++) {
+            const c = mp3Chunks[i];
+            merged.set(new Uint8Array(c.buffer, c.byteOffset, c.byteLength), pos);
+            pos += c.byteLength;
+          }
+          mp3Chunks.length = 0;
+
+          self.postMessage({ type: 'complete', workerIndex: workerIndex, mp3Buffer: merged.buffer }, [merged.buffer]);
+        };
+      `;
+
+      const workerBlob = new Blob([workerScript], { type: 'application/javascript' });
+      cachedWorkerUrl = URL.createObjectURL(workerBlob);
+      return cachedWorkerUrl;
+    }
+
+    function yieldToUI() {
+      return new Promise(resolve => setTimeout(resolve, 0));
+    }
+
+    // Time-sliced direct downsampling into Int16Array (halves memory vs Float32 and prevents main-thread freeze)
+    async function downsampleToInt16Mono(decodedAudio, targetSampleRate, startSec, endSec, onProgress) {
+      const finalDuration = Math.max(0.1, endSec - startSec);
+      const targetLength = Math.max(1, Math.floor(finalDuration * targetSampleRate));
+      const int16Data = new Int16Array(targetLength);
+
+      const srcRate = decodedAudio.sampleRate;
+      const numCh = decodedAudio.numberOfChannels;
+      const ch0 = decodedAudio.getChannelData(0);
+      const ch1 = (numCh > 1) ? decodedAudio.getChannelData(1) : null;
+      const chLen = ch0.length;
+      const maxIdx = chLen - 1;
+      const startSrcSample = Math.floor(startSec * srcRate);
+      const ratio = srcRate / targetSampleRate;
+
+      const isSameRate = (srcRate === targetSampleRate);
+      const blockSize = 65536; // ~4s of 16kHz audio per check
+      let i = 0;
+      let sliceStart = performance.now();
+
+      while (i < targetLength) {
+        const blockEnd = Math.min(i + blockSize, targetLength);
+
+        if (isSameRate) {
+          if (ch1) {
+            for (; i < blockEnd; i++) {
+              const idx = startSrcSample + i;
+              const clampedIdx = idx < chLen ? idx : maxIdx;
+              const s = (ch0[clampedIdx] + ch1[clampedIdx]) * 0.5;
+              int16Data[i] = s >= 1 ? 32767 : (s <= -1 ? -32768 : (s < 0 ? s * 32768 : s * 32767));
+            }
+          } else {
+            for (; i < blockEnd; i++) {
+              const idx = startSrcSample + i;
+              const clampedIdx = idx < chLen ? idx : maxIdx;
+              const s = ch0[clampedIdx];
+              int16Data[i] = s >= 1 ? 32767 : (s <= -1 ? -32768 : (s < 0 ? s * 32768 : s * 32767));
+            }
+          }
+        } else if (ch1) {
+          for (; i < blockEnd; i++) {
+            const srcPos = startSrcSample + i * ratio;
+            const idx = Math.floor(srcPos);
+            const frac = srcPos - idx;
+            const cIdx = idx < maxIdx ? idx : maxIdx;
+            const nIdx = idx + 1 < chLen ? idx + 1 : maxIdx;
+            const s0 = ch0[cIdx] + (ch0[nIdx] - ch0[cIdx]) * frac;
+            const s1 = ch1[cIdx] + (ch1[nIdx] - ch1[cIdx]) * frac;
+            const s = (s0 + s1) * 0.5;
+            int16Data[i] = s >= 1 ? 32767 : (s <= -1 ? -32768 : (s < 0 ? s * 32768 : s * 32767));
+          }
+        } else {
+          for (; i < blockEnd; i++) {
+            const srcPos = startSrcSample + i * ratio;
+            const idx = Math.floor(srcPos);
+            const frac = srcPos - idx;
+            const cIdx = idx < maxIdx ? idx : maxIdx;
+            const nIdx = idx + 1 < chLen ? idx + 1 : maxIdx;
+            const s = ch0[cIdx] + (ch0[nIdx] - ch0[cIdx]) * frac;
+            int16Data[i] = s >= 1 ? 32767 : (s <= -1 ? -32768 : (s < 0 ? s * 32768 : s * 32767));
+          }
+        }
+
+        // Yield every ~12ms so mobile UI spinner & scrolling stay at 60fps
+        if (i < targetLength && (performance.now() - sliceStart >= 12)) {
+          const pct = Math.floor(17 + (i / targetLength) * 5);
+          onProgress(pct, '16kHzモノラルに高速変換中...');
+          await yieldToUI();
+          sliceStart = performance.now();
+        }
+      }
+
+      return { int16Data, finalDuration };
+    }
+
     function handleFilesSelect(filesList) {
       selectedFiles = Array.from(filesList);
       if (selectedFiles.length === 0) return;
 
-      convertedResults = [];
+      revokeConvertedResults();
       resultContainer.style.display = 'none';
       batchResultContainer.style.display = 'none';
       batchResultList.innerHTML = '';
@@ -1290,7 +1516,13 @@
         fileDuration.textContent = '解析中...';
 
         const tempAudio = new Audio();
+        tempAudio.preload = 'metadata';
         tempAudio.src = selectedFileBlobUrl;
+
+        const cleanupTempAudio = () => {
+          tempAudio.removeAttribute('src');
+          try { tempAudio.load(); } catch (e) {}
+        };
 
         tempAudio.addEventListener('loadedmetadata', () => {
           audioDuration = tempAudio.duration;
@@ -1299,7 +1531,8 @@
           trimEndTime = audioDuration;
           updateTrimUI();
           updateEstimate();
-        });
+          cleanupTempAudio();
+        }, { once: true });
 
         tempAudio.addEventListener('error', () => {
           audioDuration = 90 * 60;
@@ -1308,7 +1541,8 @@
           trimEndTime = audioDuration;
           updateTrimUI();
           updateEstimate();
-        });
+          cleanupTempAudio();
+        }, { once: true });
       } else {
         selectedFile = selectedFiles[0]; // fallback
         fileCard.style.display = 'none';
@@ -1337,7 +1571,7 @@
       onProgress(2, 'ファイルを読み込み中...');
 
       // 1. Read file into ArrayBuffer
-      const fileBuffer = await new Promise((resolve, reject) => {
+      let fileBuffer = await new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.onprogress = (e) => {
           if (e.lengthComputable && e.total > 0) {
@@ -1349,56 +1583,59 @@
         reader.onerror = () => reject(reader.error);
         reader.readAsArrayBuffer(file);
       });
+
       // 2. Fast Native Decode with continuous smooth animation
       onProgress(10, '音声波形を展開中...');
       let decodeElapsedSec = 0;
       let currentProgress = 10;
       const decodeTimer = setInterval(() => {
         decodeElapsedSec += 0.5;
-        if (currentProgress < 19) {
-          const delta = (19.5 - currentProgress) * 0.08;
-          currentProgress = Math.min(19, currentProgress + Math.max(0.05, delta));
+        if (currentProgress < 17) {
+          const delta = (17.5 - currentProgress) * 0.08;
+          currentProgress = Math.min(17, currentProgress + Math.max(0.05, delta));
           const roundedPct = Math.floor(currentProgress);
           const notice = decodeElapsedSec > 4 ? ' (大容量データを処理中...)' : '';
           onProgress(roundedPct, `音声波形を展開中...${notice}`);
         }
       }, 500);
 
-      // Use native AudioContext without forced sampleRate to avoid slow browser C++ FIR resampling
       const AudioContextClass = window.AudioContext || window.webkitAudioContext;
       const tempAudioCtx = new AudioContextClass();
 
-      let decodedAudio = await new Promise((resolve, reject) => {
-        let resolved = false;
-        const onSuccess = (result) => {
-          if (!resolved) {
-            resolved = true;
-            resolve(result);
+      let decodedAudio = null;
+      try {
+        decodedAudio = await new Promise((resolve, reject) => {
+          let resolved = false;
+          const onSuccess = (result) => {
+            if (!resolved) {
+              resolved = true;
+              resolve(result);
+            }
+          };
+          const onError = (err) => {
+            if (!resolved) {
+              resolved = true;
+              reject(err || new Error('音声データの展開に失敗しました。'));
+            }
+          };
+          try {
+            const p = tempAudioCtx.decodeAudioData(fileBuffer, onSuccess, onError);
+            if (p && typeof p.then === 'function') {
+              p.then(onSuccess).catch(onError);
+            }
+          } catch (syncErr) {
+            onError(syncErr);
           }
-        };
-        const onError = (err) => {
-          if (!resolved) {
-            resolved = true;
-            reject(err || new Error('音声データの展開に失敗しました。'));
-          }
-        };
-        try {
-          // Pass buffer directly without slice to avoid double memory allocation
-          const p = tempAudioCtx.decodeAudioData(fileBuffer, onSuccess, onError);
-          if (p && typeof p.then === 'function') {
-            p.then(onSuccess).catch(onError);
-          }
-        } catch (syncErr) {
-          onError(syncErr);
-        }
-      });
+        });
+      } finally {
+        clearInterval(decodeTimer);
+        fileBuffer = null;
+        try { tempAudioCtx.close(); } catch (e) {}
+      }
 
-      clearInterval(decodeTimer);
-      try { tempAudioCtx.close(); } catch(e){}
+      onProgress(17, '16kHzモノラルに高速変換中...');
 
-      onProgress(19, '16kHzモノラルに高速変換中...');
-
-      // 3. Fast direct downsampling and mono mixing (0.1s in-memory single-pass)
+      // 3. Time-sliced direct Int16 downsampling in isolated scope so AudioBuffer is GC-eligible immediately
       const targetSampleRate = 16000;
       const origDuration = decodedAudio.duration;
       let startSec = 0;
@@ -1409,155 +1646,114 @@
         endSec = Math.min(origDuration, Math.max(startSec + 0.1, options.trimEnd));
       }
 
-      const finalDuration = Math.max(0.1, endSec - startSec);
-      const targetLength = Math.max(1, Math.floor(finalDuration * targetSampleRate));
-      const monoData = new Float32Array(targetLength);
+      const downsampled = await downsampleToInt16Mono(decodedAudio, targetSampleRate, startSec, endSec, onProgress);
+      let int16Data = downsampled.int16Data;
+      const finalDuration = downsampled.finalDuration;
 
-      const srcRate = decodedAudio.sampleRate;
-      const numCh = decodedAudio.numberOfChannels;
-      const ch0 = decodedAudio.getChannelData(0);
-      const ch1 = (numCh > 1) ? decodedAudio.getChannelData(1) : null;
-      const startSrcSample = Math.floor(startSec * srcRate);
-      const ratio = srcRate / targetSampleRate;
-
-      // Ultra-fast single-pass linear interpolation & stereo downmixing
-      for (let i = 0; i < targetLength; i++) {
-        const srcPos = startSrcSample + i * ratio;
-        const idx = Math.min(Math.floor(srcPos), ch0.length - 1);
-        const frac = srcPos - Math.floor(srcPos);
-        const nextIdx = Math.min(idx + 1, ch0.length - 1);
-
-        if (ch1) {
-          const s0 = ch0[idx] * (1 - frac) + ch0[nextIdx] * frac;
-          const s1 = ch1[idx] * (1 - frac) + ch1[nextIdx] * frac;
-          monoData[i] = (s0 + s1) * 0.5;
-        } else {
-          monoData[i] = ch0[idx] * (1 - frac) + ch0[nextIdx] * frac;
-        }
-      }
-
-      // Immediately release massive PCM AudioBuffer to allow browser GC before MP3 encoding
+      // Release massive PCM AudioBuffer and yield once so browser GC can reclaim memory before spawning Workers
       decodedAudio = null;
+      await yieldToUI();
 
-      // 4. Parallel MP3 Encoding
+      // 4. Adaptive Parallel MP3 Encoding (Zero-copy Transferable input & output)
       const kbps = calculateBitrate(finalDuration, options.selectedMode, options.customTargetMb);
-      const cores = navigator.hardwareConcurrency || 4;
-      const numWorkers = Math.max(1, Math.min(cores, 6));
+      const totalSamples = int16Data.length;
+      const numWorkers = getOptimalWorkerCount(totalSamples);
 
-      onProgress(20, `MP3(${kbps}kbps, ${numWorkers}並列)に圧縮中...`);
+      onProgress(22, `MP3(${kbps}kbps${numWorkers > 1 ? `, ${numWorkers}並列` : ''})に圧縮中...`);
 
       return new Promise((resolve, reject) => {
         let workerSuccess = false;
+        const workerUrl = window.Worker ? getEncoderWorkerUrl() : null;
 
-        if (window.Worker && lameJsSource) {
+        if (workerUrl) {
           try {
             const frameSize = 1152;
-            const totalSamples = monoData.length;
             const totalFrames = Math.ceil(totalSamples / frameSize);
             const framesPerWorker = Math.ceil(totalFrames / numWorkers);
 
-            const workerScript = `
-              ${lameJsSource}
-              self.onmessage = function(e) {
-                const { workerIndex, monoBuffer, sampleRate, kbps } = e.data;
-                const monoData = new Float32Array(monoBuffer);
-                const totalSamples = monoData.length;
-                const mp3Encoder = new lamejs.Mp3Encoder(1, sampleRate, kbps);
-                const mp3Data = [];
-
-                const chunkSize = 1152 * 32;
-                const int16Chunk = new Int16Array(chunkSize);
-                let offset = 0;
-                let lastReportTime = Date.now();
-
-                while (offset < totalSamples) {
-                  const end = Math.min(offset + chunkSize, totalSamples);
-                  const count = end - offset;
-
-                  for (let i = 0; i < count; i++) {
-                    let s = monoData[offset + i];
-                    if (s > 1) s = 1;
-                    else if (s < -1) s = -1;
-                    int16Chunk[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-                  }
-
-                  const chunkToEncode = (count === chunkSize) ? int16Chunk : int16Chunk.subarray(0, count);
-                  const mp3buf = mp3Encoder.encodeBuffer(chunkToEncode);
-                  if (mp3buf.length > 0) mp3Data.push(mp3buf);
-                  offset = end;
-
-                  const now = Date.now();
-                  if (now - lastReportTime > 120 || offset === totalSamples) {
-                    self.postMessage({ type: 'progress', workerIndex: workerIndex, processed: offset });
-                    lastReportTime = now;
-                  }
-                }
-
-                const finalBuf = mp3Encoder.flush();
-                if (finalBuf.length > 0) mp3Data.push(finalBuf);
-                self.postMessage({ type: 'complete', workerIndex: workerIndex, mp3Data: mp3Data });
-              };
-            `;
-
-            const workerBlob = new Blob([workerScript], { type: 'application/javascript' });
-            const workerUrl = URL.createObjectURL(workerBlob);
-
-            const workerResults = new Array(numWorkers);
-            let completedWorkers = 0;
-            const processedPerWorker = new Array(numWorkers).fill(0);
-            const workers = [];
-
+            // Build exact non-empty ranges
+            const ranges = [];
             for (let w = 0; w < numWorkers; w++) {
               const startSample = w * framesPerWorker * frameSize;
               const endSample = Math.min((w + 1) * framesPerWorker * frameSize, totalSamples);
-              const chunkData = monoData.subarray(startSample, endSample);
+              if (endSample > startSample) {
+                ranges.push({ startSample, endSample });
+              }
+            }
 
-              const worker = new Worker(workerUrl);
-              workers.push(worker);
-              const transferBuffer = chunkData.slice().buffer;
+            const activeCount = ranges.length;
+            const workerResults = new Array(activeCount);
+            let completedWorkers = 0;
+            const processedPerWorker = new Array(activeCount).fill(0);
+            const workers = new Array(activeCount);
+            let failed = false;
+
+            // Create all workers first so initialization errors fall back cleanly before detaching buffer
+            for (let w = 0; w < activeCount; w++) {
+              workers[w] = new Worker(workerUrl);
+            }
+
+            for (let w = 0; w < activeCount; w++) {
+              const worker = workers[w];
+              const { startSample, endSample } = ranges[w];
+
+              // Zero-copy transfer when single worker; slice only when splitting across multiple workers
+              const transferBuffer = (activeCount === 1)
+                ? int16Data.buffer
+                : int16Data.slice(startSample, endSample).buffer;
 
               worker.onmessage = function(ev) {
+                if (failed) return;
                 if (ev.data.type === 'progress') {
                   processedPerWorker[ev.data.workerIndex] = ev.data.processed;
-                  const totalDone = processedPerWorker.reduce((a, b) => a + b, 0);
-                  const pct = Math.floor(20 + (totalDone / totalSamples) * 78);
+                  let totalDone = 0;
+                  for (let k = 0; k < activeCount; k++) totalDone += processedPerWorker[k];
+                  const pct = Math.floor(22 + (totalDone / totalSamples) * 77);
                   onProgress(pct, `MP3(${kbps}kbps)に圧縮中...`);
                 } else if (ev.data.type === 'complete') {
-                  workerResults[ev.data.workerIndex] = ev.data.mp3Data;
+                  const idx = ev.data.workerIndex;
+                  workerResults[idx] = ev.data.mp3Buffer;
+                  // Immediately terminate finished worker to free its V8 heap
+                  if (workers[idx]) {
+                    workers[idx].terminate();
+                    workers[idx] = null;
+                  }
                   completedWorkers++;
 
-                  if (completedWorkers === numWorkers) {
-                    workers.forEach(wk => wk.terminate());
-                    URL.revokeObjectURL(workerUrl);
-
-                    const mergedMp3 = [];
-                    for (let i = 0; i < numWorkers; i++) {
-                      if (workerResults[i]) {
-                        for (const buf of workerResults[i]) {
-                          mergedMp3.push(buf);
-                        }
-                      }
-                    }
-                    finishEncoding(mergedMp3);
+                  if (completedWorkers === activeCount) {
+                    finishEncoding(workerResults);
+                    workerResults.length = 0;
                   }
                 }
               };
 
               worker.onerror = function(err) {
-                console.warn('Worker error, fallback to main thread:', err);
-                workers.forEach(wk => wk.terminate());
-                URL.revokeObjectURL(workerUrl);
-                fallbackMainThread();
+                if (failed) return;
+                failed = true;
+                console.warn('Worker error:', err);
+                for (let k = 0; k < activeCount; k++) {
+                  if (workers[k]) {
+                    workers[k].terminate();
+                    workers[k] = null;
+                  }
+                }
+                if (int16Data && int16Data.buffer && int16Data.buffer.byteLength > 0) {
+                  fallbackMainThread();
+                } else {
+                  reject(new Error('音声エンコード中にメモリまたはワーカーエラーが発生しました。'));
+                }
               };
 
               worker.postMessage({
                 workerIndex: w,
-                monoBuffer: transferBuffer,
+                pcmBuffer: transferBuffer,
                 sampleRate: targetSampleRate,
                 kbps: kbps
               }, [transferBuffer]);
             }
 
+            // Release main-thread Int16Array reference immediately after dispatching chunks
+            int16Data = null;
             workerSuccess = true;
           } catch (wErr) {
             console.warn('Worker init failed, fallback:', wErr);
@@ -1569,40 +1765,36 @@
         }
 
         function fallbackMainThread() {
+          if (typeof lamejs === 'undefined') {
+            reject(new Error('MP3エンコーダーの読み込みに失敗しました。ページを再読み込みしてください。'));
+            return;
+          }
           const mp3Encoder = new lamejs.Mp3Encoder(1, targetSampleRate, kbps);
           const mp3Data = [];
-          const chunkSize = 1152 * 32;
-          const int16Chunk = new Int16Array(chunkSize);
-          const totalSamples = monoData.length;
+          const chunkSize = 1152 * 16;
+          const totalLen = int16Data.length;
           let offset = 0;
 
           function encodeTimeSlice() {
             const sliceStart = performance.now();
-            while (offset < totalSamples && (performance.now() - sliceStart < 25)) {
-              const end = Math.min(offset + chunkSize, totalSamples);
-              const count = end - offset;
-
-              for (let i = 0; i < count; i++) {
-                let s = monoData[offset + i];
-                if (s > 1) s = 1;
-                else if (s < -1) s = -1;
-                int16Chunk[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-              }
-
-              const chunkToEncode = (count === chunkSize) ? int16Chunk : int16Chunk.subarray(0, count);
-              const mp3buf = mp3Encoder.encodeBuffer(chunkToEncode);
+            // Keep each slice <= 12ms so mobile UI stays smooth
+            while (offset < totalLen && (performance.now() - sliceStart < 12)) {
+              const end = Math.min(offset + chunkSize, totalLen);
+              const slice = int16Data.subarray(offset, end);
+              const mp3buf = mp3Encoder.encodeBuffer(slice);
               if (mp3buf.length > 0) mp3Data.push(mp3buf);
               offset = end;
             }
 
-            const pct = Math.floor(20 + (offset / totalSamples) * 78);
+            const pct = Math.floor(22 + (offset / totalLen) * 77);
             onProgress(pct, `MP3(${kbps}kbps)に圧縮中...`);
 
-            if (offset < totalSamples) {
+            if (offset < totalLen) {
               setTimeout(encodeTimeSlice, 0);
             } else {
               const finalBuf = mp3Encoder.flush();
               if (finalBuf.length > 0) mp3Data.push(finalBuf);
+              int16Data = null;
               finishEncoding(mp3Data);
             }
           }
@@ -1610,8 +1802,8 @@
           encodeTimeSlice();
         }
 
-        function finishEncoding(mp3Data) {
-          const blob = new Blob(mp3Data, { type: 'audio/mp3' });
+        function finishEncoding(mp3Parts) {
+          const blob = new Blob(mp3Parts, { type: 'audio/mp3' });
           const origBase = file.name.replace(/\.[^/.]+$/, "");
           const outFileName = options.trimActive ? `${origBase}_trimmed.mp3` : `${origBase}_compressed.mp3`;
           const url = URL.createObjectURL(blob);
@@ -1630,18 +1822,16 @@
       if (!selectedFiles || selectedFiles.length === 0) return;
 
       pausePreview();
+      revokeConvertedResults();
       btnConvert.disabled = true;
       progressContainer.style.display = 'block';
       resultContainer.style.display = 'none';
       batchResultContainer.style.display = 'none';
       batchResultList.innerHTML = '';
-      convertedResults = [];
 
-      progressBar.style.backgroundColor = '#3b82f6';
-      progressBar.style.width = '0%';
+      progressBar.classList.remove('error');
       progressSpinner.style.display = 'inline-block';
-      statusLabel.textContent = '初期化中...';
-      percentLabel.textContent = '0%';
+      updateProgressUI(0, '初期化中...', true);
 
       try {
         if (!lameJsSource) {
@@ -1670,13 +1860,8 @@
 
           const res = await encodeSingleAudioFile(file, options, (filePct, label) => {
             const overallPct = Math.floor((fileIndex / totalFiles) * 100 + (filePct / totalFiles));
-            progressBar.style.width = overallPct + '%';
-            percentLabel.textContent = overallPct + '%';
-            if (totalFiles > 1) {
-              statusLabel.textContent = `[${fileIndex + 1}/${totalFiles}] ${label}`;
-            } else {
-              statusLabel.textContent = label;
-            }
+            const displayLabel = totalFiles > 1 ? `[${fileIndex + 1}/${totalFiles}] ${label}` : label;
+            updateProgressUI(overallPct, displayLabel);
           });
 
           convertedResults.push(res);
@@ -1689,10 +1874,11 @@
         }
 
         // All done
-        progressBar.style.width = '100%';
-        percentLabel.textContent = '100%';
         progressSpinner.style.display = 'none';
-        statusLabel.textContent = isSingle ? (options.trimActive ? '区間切り出し完了！' : '変換完了！') : `全${totalFiles}件の圧縮が完了しました`;
+        const doneLabel = isSingle
+          ? (options.trimActive ? '区間切り出し完了！' : '変換完了！')
+          : `全${totalFiles}件の圧縮が完了しました`;
+        updateProgressUI(100, doneLabel, true);
         btnConvert.disabled = false;
 
         if (isSingle) {
@@ -1711,7 +1897,7 @@
         console.error(err);
         if (progressSpinner) progressSpinner.style.display = 'none';
         statusLabel.textContent = 'エラーが発生しました: ' + err.message;
-        progressBar.style.backgroundColor = '#ef4444';
+        progressBar.classList.add('error');
         btnConvert.disabled = false;
         alert('変換中にエラーが発生しました: ' + err.message);
       }
