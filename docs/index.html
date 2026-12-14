@@ -75,6 +75,14 @@
       margin-bottom: 8px;
     }
 
+    .title-row {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      margin-bottom: 4px;
+    }
+
     h1 {
       font-size: 20px;
       font-weight: 700;
@@ -82,7 +90,19 @@
       background: linear-gradient(180deg, #ffffff 0%, #cbd5e1 100%);
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent;
-      margin-bottom: 4px;
+      margin-bottom: 0;
+    }
+
+    .version-badge {
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      padding: 2px 7px;
+      border-radius: 9999px;
+      background: rgba(59, 130, 246, 0.16);
+      color: #93c5fd;
+      border: 1px solid rgba(59, 130, 246, 0.32);
+      line-height: 1.4;
     }
 
     .subtitle {
@@ -353,6 +373,10 @@
       transform-origin: left center;
       transform: scaleX(0);
       transition: transform 0.15s linear;
+    }
+
+    .progress-container.is-converting .progress-bar-fill,
+    .progress-container.is-converting .spinner {
       will-change: transform;
     }
 
@@ -384,7 +408,6 @@
       animation: spin 0.7s linear infinite;
       display: inline-block;
       flex-shrink: 0;
-      will-change: transform;
     }
 
     @keyframes spin {
@@ -729,13 +752,16 @@
       transform: scale(0.98);
     }
 
-    /* Mobile GPU optimization: eliminate heavy backdrop blur and large shadows */
+    /* Mobile / Adreno TBDR GPU optimization: eliminate heavy backdrop blur, full-screen radial gradients, and shadows */
     @media (pointer: coarse), (max-width: 768px) {
+      body {
+        background-image: none;
+      }
       .card {
-        background: rgba(20, 27, 45, 0.94);
+        background: rgba(20, 27, 45, 0.96);
         backdrop-filter: none;
         -webkit-backdrop-filter: none;
-        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.2);
+        box-shadow: none;
       }
       .btn-main, .btn-download, .btn-batch-all {
         box-shadow: none;
@@ -751,13 +777,15 @@
       }
     }
   </style>
-  <script src="lame.min.js" defer></script>
 </head>
 <body>
 
   <div class="container">
     <header>
-      <h1>音声圧縮</h1>
+      <div class="title-row">
+        <h1>音声圧縮</h1>
+        <span class="version-badge" id="appVersion">v2.0</span>
+      </div>
       <p class="subtitle">100MB未満のMP3に最適化</p>
     </header>
 
@@ -935,11 +963,12 @@
     </div>
 
     <div class="privacy-notice">
-      🔒 完全端末内処理 (オフライン動作)
+      🔒 完全端末内処理 (オフライン動作) · <span id="footerVersion">v2.0</span>
     </div>
   </div>
 
   <script>
+    const APP_VERSION = 'v2.0';
     let selectedFile = null;
     let selectedFiles = [];
     let audioDuration = 0;
@@ -954,7 +983,7 @@
 
     // Idle preload lamejs source for Web Worker so initial page paint is never blocked
     const preloadLameJs = () => {
-      if (lameJsSource) return;
+      if (lameJsSource || cachedWorkerUrl) return;
       fetch('lame.min.js')
         .then(r => r.text())
         .then(t => { lameJsSource = t; })
@@ -1009,6 +1038,7 @@
     let trimStartTime = 0;
     let trimEndTime = 0;
     let previewAudio = new Audio();
+    previewAudio.preload = 'metadata';
     let isPreviewPlaying = false;
     let selectedFileBlobUrl = null;
 
@@ -1200,7 +1230,15 @@
       previewAudio.pause();
       isPreviewPlaying = false;
       previewPlayIcon.textContent = '▶';
-      previewPlayText.textContent = '選択区間を試聴';
+      previewPlayText.textContent = '試聴';
+    }
+
+    function releasePreviewAudio() {
+      pausePreview();
+      if (previewAudio.src) {
+        previewAudio.removeAttribute('src');
+        try { previewAudio.load(); } catch (e) {}
+      }
     }
 
     previewAudio.addEventListener('timeupdate', () => {
@@ -1304,6 +1342,7 @@
     }
 
     window.addEventListener('pagehide', () => {
+      releaseWakeLock();
       revokeConvertedResults();
       if (selectedFileBlobUrl) {
         try { URL.revokeObjectURL(selectedFileBlobUrl); } catch (e) {}
@@ -1327,67 +1366,131 @@
       }
     }
 
-    function getOptimalWorkerCount(totalSamples) {
-      // Short audio (< 30s at 16kHz): single worker avoids startup overhead
-      if (totalSamples < 480000) return 1;
-
-      const cores = navigator.hardwareConcurrency || 4;
-      const devMem = navigator.deviceMemory || 0;
-      const isMobile = (navigator.userAgentData && navigator.userAgentData.mobile)
-        || /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)
-        || (window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
-
-      if (isMobile) {
-        // Cap mobile concurrency to keep UI responsive and prevent thermal throttling / OOM
-        if (devMem >= 8) return Math.max(1, Math.min(cores, 3));
-        return Math.max(1, Math.min(cores, 2));
-      }
-      return Math.max(1, Math.min(cores, 4));
+    let activeWakeLock = null;
+    async function acquireWakeLock() {
+      if (!('wakeLock' in navigator) || !navigator.wakeLock) return;
+      try {
+        activeWakeLock = await navigator.wakeLock.request('screen');
+        activeWakeLock.addEventListener('release', () => { activeWakeLock = null; });
+      } catch (e) {}
     }
 
-    function getEncoderWorkerUrl() {
+    function releaseWakeLock() {
+      if (activeWakeLock) {
+        try { activeWakeLock.release(); } catch (e) {}
+        activeWakeLock = null;
+      }
+    }
+
+    function getDeviceProfile() {
+      const ua = navigator.userAgent || '';
+      const cores = navigator.hardwareConcurrency || 4;
+      const devMem = navigator.deviceMemory || 0;
+      const isAndroid = /Android/i.test(ua);
+      const isMobile = isAndroid
+        || (navigator.userAgentData && navigator.userAgentData.mobile)
+        || /iPhone|iPad|iPod|Mobile/i.test(ua)
+        || (window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+      const isLowMem = (isMobile && (devMem === 0 || devMem <= 6)) || (devMem > 0 && devMem <= 4);
+
+      // Tuned for Snapdragon Android (Kryo big.LITTLE L1 32-64KB / L2 128-256KB, MediaCodec small input queue, LMKD RAM limits)
+      return {
+        cores,
+        devMem,
+        isAndroid,
+        isMobile,
+        isLowMem,
+        readChunkBytes: isAndroid ? 256 * 1024 : (isLowMem ? 512 * 1024 : 1024 * 1024),
+        maxInFlight: isAndroid ? 2 : (isLowMem ? 2 : (isMobile ? 3 : 4)),
+        mp3EmitBytes: isAndroid ? 192 * 1024 : (isLowMem ? 256 * 1024 : 512 * 1024),
+        pcmChunkFrames: isAndroid ? (1152 * 32) : (1152 * 48),       // Android: 72KB fits inside Kryo L2 cache
+        workerBlockFrames: isAndroid ? (1152 * 8) : (1152 * 16),     // Android: 18KB fits inside Kryo L1D cache
+        maxDecodeQueue: isAndroid ? 8 : (isMobile ? 12 : 24),        // Prevent Qualcomm MediaCodec input buffer stall
+        sliceBudgetMs: isAndroid ? 8 : (isLowMem ? 10 : 14),
+        gcIntervalChunks: isAndroid ? 20 : 0
+      };
+    }
+
+    // Dynamic load monitor that detects UI thread stalls / thermal throttling and adds brief cooldowns
+    class AdaptiveLoadMonitor {
+      constructor(profile) {
+        this.budgetMs = profile.sliceBudgetMs;
+        this.isLowMem = profile.isLowMem;
+        this.isAndroid = profile.isAndroid;
+        this.gcIntervalChunks = profile.gcIntervalChunks || 0;
+        this.chunkCounter = 0;
+        this.cooldownMs = 0;
+        this.lastWorkStart = performance.now();
+        this.throttled = false;
+      }
+
+      resetTimer() {
+        this.lastWorkStart = performance.now();
+      }
+
+      async noteChunkProcessed() {
+        if (!this.gcIntervalChunks) return;
+        this.chunkCounter++;
+        if (this.chunkCounter % this.gcIntervalChunks === 0) {
+          // Periodic micro-pause on Android lets V8 minor GC & MediaCodec recycle buffers
+          await new Promise(resolve => setTimeout(resolve, this.cooldownMs > 0 ? this.cooldownMs : 8));
+          this.lastWorkStart = performance.now();
+        }
+      }
+
+      async maybeYield(force = false) {
+        const elapsed = performance.now() - this.lastWorkStart;
+        if (!force && elapsed < this.budgetMs) return;
+
+        const waitMs = this.cooldownMs;
+        const t0 = performance.now();
+        await new Promise(resolve => setTimeout(resolve, waitMs));
+        const actualLag = (performance.now() - t0) - waitMs;
+
+        const highLagThreshold = this.isAndroid ? 35 : 45;
+        if (actualLag > highLagThreshold) {
+          const maxCool = this.isAndroid ? 40 : (this.isLowMem ? 35 : 20);
+          this.cooldownMs = Math.min(maxCool, this.cooldownMs + 8);
+          this.throttled = true;
+        } else if (actualLag < 12 && this.cooldownMs > 0) {
+          this.cooldownMs = Math.max(0, this.cooldownMs - 4);
+          if (this.cooldownMs === 0) this.throttled = false;
+        }
+        this.lastWorkStart = performance.now();
+      }
+    }
+
+    let lameMainThreadPromise = null;
+    function loadLameJsMainThread() {
+      if (typeof lamejs !== 'undefined') return Promise.resolve();
+      if (lameMainThreadPromise) return lameMainThreadPromise;
+      lameMainThreadPromise = new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = 'lame.min.js';
+        s.onload = () => resolve();
+        s.onerror = () => reject(new Error('MP3エンコーダーの読み込みに失敗しました。'));
+        document.head.appendChild(s);
+      });
+      return lameMainThreadPromise;
+    }
+
+    function getStreamingWorkerUrl() {
       if (cachedWorkerUrl) return cachedWorkerUrl;
       if (!lameJsSource) return null;
 
       const workerScript = `
         ${lameJsSource}
-        self.onmessage = function(e) {
-          const { workerIndex, pcmBuffer, sampleRate, kbps } = e.data;
-          const int16Data = new Int16Array(pcmBuffer);
-          const totalSamples = int16Data.length;
-          const mp3Encoder = new lamejs.Mp3Encoder(1, sampleRate, kbps);
-          const mp3Chunks = [];
-          let totalBytes = 0;
+        let mp3Encoder = null;
+        let mp3Chunks = [];
+        let bufferedBytes = 0;
+        let emitThreshold = 262144;
+        let encodeBlockSize = 1152 * 16;
+        let totalEncodedSamples = 0;
 
-          const chunkSize = 1152 * 16;
-          let offset = 0;
-          let lastReportTime = Date.now();
-
-          while (offset < totalSamples) {
-            const end = Math.min(offset + chunkSize, totalSamples);
-            const slice = int16Data.subarray(offset, end);
-            const mp3buf = mp3Encoder.encodeBuffer(slice);
-            if (mp3buf.length > 0) {
-              mp3Chunks.push(mp3buf);
-              totalBytes += mp3buf.length;
-            }
-            offset = end;
-
-            const now = Date.now();
-            if (now - lastReportTime > 200 || offset === totalSamples) {
-              self.postMessage({ type: 'progress', workerIndex: workerIndex, processed: offset });
-              lastReportTime = now;
-            }
-          }
-
-          const finalBuf = mp3Encoder.flush();
-          if (finalBuf.length > 0) {
-            mp3Chunks.push(finalBuf);
-            totalBytes += finalBuf.length;
-          }
-
-          // Merge into single contiguous Uint8Array and transfer zero-copy
-          const merged = new Uint8Array(totalBytes);
+        function flushToMain(force) {
+          if (bufferedBytes === 0) return;
+          if (!force && bufferedBytes < emitThreshold) return;
+          const merged = new Uint8Array(bufferedBytes);
           let pos = 0;
           for (let i = 0; i < mp3Chunks.length; i++) {
             const c = mp3Chunks[i];
@@ -1395,93 +1498,1723 @@
             pos += c.byteLength;
           }
           mp3Chunks.length = 0;
+          bufferedBytes = 0;
+          self.postMessage({ type: 'data', mp3Buffer: merged.buffer }, [merged.buffer]);
+        }
 
-          self.postMessage({ type: 'complete', workerIndex: workerIndex, mp3Buffer: merged.buffer }, [merged.buffer]);
+        self.onmessage = function(e) {
+          const msg = e.data;
+          try {
+            if (msg.type === 'init') {
+              mp3Encoder = new lamejs.Mp3Encoder(1, msg.sampleRate, msg.kbps);
+              mp3Chunks = [];
+              bufferedBytes = 0;
+              emitThreshold = msg.emitThreshold || 262144;
+              encodeBlockSize = msg.encodeBlockSize || (1152 * 16);
+              totalEncodedSamples = 0;
+              self.postMessage({ type: 'ready' });
+            } else if (msg.type === 'chunk') {
+              const int16Data = new Int16Array(msg.pcmBuffer);
+              const total = int16Data.length;
+              const block = encodeBlockSize;
+              let off = 0;
+              while (off < total) {
+                const end = Math.min(off + block, total);
+                const mp3buf = mp3Encoder.encodeBuffer(int16Data.subarray(off, end));
+                if (mp3buf.length > 0) {
+                  mp3Chunks.push(mp3buf);
+                  bufferedBytes += mp3buf.length;
+                }
+                off = end;
+              }
+              totalEncodedSamples += total;
+              flushToMain(false);
+              self.postMessage({ type: 'ack', processedSamples: totalEncodedSamples });
+            } else if (msg.type === 'finish') {
+              if (mp3Encoder) {
+                const finalBuf = mp3Encoder.flush();
+                if (finalBuf.length > 0) {
+                  mp3Chunks.push(finalBuf);
+                  bufferedBytes += finalBuf.length;
+                }
+              }
+              flushToMain(true);
+              mp3Encoder = null;
+              self.postMessage({ type: 'done' });
+            }
+          } catch (err) {
+            self.postMessage({ type: 'error', message: (err && err.message) ? err.message : String(err) });
+          }
         };
       `;
 
       const workerBlob = new Blob([workerScript], { type: 'application/javascript' });
       cachedWorkerUrl = URL.createObjectURL(workerBlob);
+      // Free large script string once Worker Blob URL is created
+      lameJsSource = '';
       return cachedWorkerUrl;
     }
 
-    function yieldToUI() {
-      return new Promise(resolve => setTimeout(resolve, 0));
-    }
+    // Ultra low-memory streaming MP3 encoder with backpressure and Blob offloading
+    class StreamingMp3Encoder {
+      constructor(sampleRate, kbps, profile) {
+        this.sampleRate = sampleRate;
+        this.kbps = kbps;
+        this.profile = profile;
+        this.maxInFlight = profile.maxInFlight;
+        this.emitThreshold = profile.mp3EmitBytes;
+        this.inFlight = 0;
+        this.mp3Blobs = [];
+        this.worker = null;
+        this.useWorker = false;
+        this.aborted = false;
+        this.error = null;
+        this.ackWaiters = [];
+        this.doneResolve = null;
+        this.doneReject = null;
+        this.mainEncoder = null;
+        this.mainChunks = [];
+        this.mainBufferedBytes = 0;
+      }
 
-    // Time-sliced direct downsampling into Int16Array (halves memory vs Float32 and prevents main-thread freeze)
-    async function downsampleToInt16Mono(decodedAudio, targetSampleRate, startSec, endSec, onProgress) {
-      const finalDuration = Math.max(0.1, endSec - startSec);
-      const targetLength = Math.max(1, Math.floor(finalDuration * targetSampleRate));
-      const int16Data = new Int16Array(targetLength);
-
-      const srcRate = decodedAudio.sampleRate;
-      const numCh = decodedAudio.numberOfChannels;
-      const ch0 = decodedAudio.getChannelData(0);
-      const ch1 = (numCh > 1) ? decodedAudio.getChannelData(1) : null;
-      const chLen = ch0.length;
-      const maxIdx = chLen - 1;
-      const startSrcSample = Math.floor(startSec * srcRate);
-      const ratio = srcRate / targetSampleRate;
-
-      const isSameRate = (srcRate === targetSampleRate);
-      const blockSize = 65536; // ~4s of 16kHz audio per check
-      let i = 0;
-      let sliceStart = performance.now();
-
-      while (i < targetLength) {
-        const blockEnd = Math.min(i + blockSize, targetLength);
-
-        if (isSameRate) {
-          if (ch1) {
-            for (; i < blockEnd; i++) {
-              const idx = startSrcSample + i;
-              const clampedIdx = idx < chLen ? idx : maxIdx;
-              const s = (ch0[clampedIdx] + ch1[clampedIdx]) * 0.5;
-              int16Data[i] = s >= 1 ? 32767 : (s <= -1 ? -32768 : (s < 0 ? s * 32768 : s * 32767));
-            }
-          } else {
-            for (; i < blockEnd; i++) {
-              const idx = startSrcSample + i;
-              const clampedIdx = idx < chLen ? idx : maxIdx;
-              const s = ch0[clampedIdx];
-              int16Data[i] = s >= 1 ? 32767 : (s <= -1 ? -32768 : (s < 0 ? s * 32768 : s * 32767));
-            }
-          }
-        } else if (ch1) {
-          for (; i < blockEnd; i++) {
-            const srcPos = startSrcSample + i * ratio;
-            const idx = Math.floor(srcPos);
-            const frac = srcPos - idx;
-            const cIdx = idx < maxIdx ? idx : maxIdx;
-            const nIdx = idx + 1 < chLen ? idx + 1 : maxIdx;
-            const s0 = ch0[cIdx] + (ch0[nIdx] - ch0[cIdx]) * frac;
-            const s1 = ch1[cIdx] + (ch1[nIdx] - ch1[cIdx]) * frac;
-            const s = (s0 + s1) * 0.5;
-            int16Data[i] = s >= 1 ? 32767 : (s <= -1 ? -32768 : (s < 0 ? s * 32768 : s * 32767));
-          }
-        } else {
-          for (; i < blockEnd; i++) {
-            const srcPos = startSrcSample + i * ratio;
-            const idx = Math.floor(srcPos);
-            const frac = srcPos - idx;
-            const cIdx = idx < maxIdx ? idx : maxIdx;
-            const nIdx = idx + 1 < chLen ? idx + 1 : maxIdx;
-            const s = ch0[cIdx] + (ch0[nIdx] - ch0[cIdx]) * frac;
-            int16Data[i] = s >= 1 ? 32767 : (s <= -1 ? -32768 : (s < 0 ? s * 32768 : s * 32767));
+      async init() {
+        const workerUrl = window.Worker ? getStreamingWorkerUrl() : null;
+        if (workerUrl) {
+          try {
+            this.worker = new Worker(workerUrl);
+            this.useWorker = true;
+            await new Promise((resolve, reject) => {
+              this.worker.onmessage = (ev) => {
+                if (this.aborted) return;
+                const d = ev.data;
+                if (d.type === 'ready') {
+                  resolve();
+                } else if (d.type === 'data') {
+                  // Immediately wrap into Blob so browser can offload out of V8 JS heap
+                  this.mp3Blobs.push(new Blob([d.mp3Buffer]));
+                } else if (d.type === 'ack') {
+                  this.inFlight = Math.max(0, this.inFlight - 1);
+                  while (this.ackWaiters.length > 0 && this.inFlight < this.maxInFlight) {
+                    const fn = this.ackWaiters.shift();
+                    fn();
+                  }
+                } else if (d.type === 'done') {
+                  this._cleanupWorker();
+                  if (this.doneResolve) this.doneResolve();
+                } else if (d.type === 'error') {
+                  const err = new Error(d.message || 'エンコードエラー');
+                  this.error = err;
+                  this._cleanupWorker();
+                  reject(err);
+                  this._rejectAll(err);
+                }
+              };
+              this.worker.onerror = (e) => {
+                const err = new Error('ワーカー処理エラー');
+                this.error = err;
+                this._cleanupWorker();
+                reject(err);
+                this._rejectAll(err);
+              };
+              this.worker.postMessage({
+                type: 'init',
+                sampleRate: this.sampleRate,
+                kbps: this.kbps,
+                emitThreshold: this.emitThreshold,
+                encodeBlockSize: this.profile.workerBlockFrames || (1152 * 16)
+              });
+            });
+            return;
+          } catch (wErr) {
+            console.warn('Streaming Worker init failed, fallback to main thread:', wErr);
+            this._cleanupWorker();
+            this.useWorker = false;
+            this.error = null;
           }
         }
 
-        // Yield every ~12ms so mobile UI spinner & scrolling stay at 60fps
-        if (i < targetLength && (performance.now() - sliceStart >= 12)) {
-          const pct = Math.floor(17 + (i / targetLength) * 5);
-          onProgress(pct, '16kHzモノラルに高速変換中...');
-          await yieldToUI();
-          sliceStart = performance.now();
+        await loadLameJsMainThread();
+        this.mainEncoder = new lamejs.Mp3Encoder(1, this.sampleRate, this.kbps);
+      }
+
+      _cleanupWorker() {
+        if (this.worker) {
+          try { this.worker.terminate(); } catch (e) {}
+          this.worker = null;
         }
       }
 
-      return { int16Data, finalDuration };
+      _rejectAll(err) {
+        while (this.ackWaiters.length > 0) {
+          const fn = this.ackWaiters.shift();
+          fn(err);
+        }
+        if (this.doneReject) {
+          const r = this.doneReject;
+          this.doneReject = null;
+          r(err);
+        }
+      }
+
+      async pushPcm(int16Chunk, loadMonitor) {
+        if (this.aborted || !int16Chunk || int16Chunk.length === 0) return;
+        if (this.error) throw this.error;
+
+        if (this.useWorker && this.worker) {
+          // Backpressure: wait if Worker queue is full so PCM never piles up in RAM
+          if (this.inFlight >= this.maxInFlight) {
+            await new Promise((resolve, reject) => {
+              this.ackWaiters.push((err) => err ? reject(err) : resolve());
+            });
+            if (this.error) throw this.error;
+          }
+          const buf = (int16Chunk.byteOffset === 0 && int16Chunk.byteLength === int16Chunk.buffer.byteLength)
+            ? int16Chunk.buffer
+            : int16Chunk.slice().buffer;
+          this.inFlight++;
+          this.worker.postMessage({ type: 'chunk', pcmBuffer: buf }, [buf]);
+          if (loadMonitor) await loadMonitor.noteChunkProcessed();
+        } else {
+          // Main thread time-sliced fallback
+          const block = this.profile.workerBlockFrames || (1152 * 16);
+          let off = 0;
+          const total = int16Chunk.length;
+          while (off < total) {
+            const end = Math.min(off + block, total);
+            const mp3buf = this.mainEncoder.encodeBuffer(int16Chunk.subarray(off, end));
+            if (mp3buf.length > 0) {
+              this.mainChunks.push(mp3buf);
+              this.mainBufferedBytes += mp3buf.length;
+            }
+            off = end;
+            if (this.mainBufferedBytes >= this.emitThreshold) {
+              this.mp3Blobs.push(new Blob(this.mainChunks));
+              this.mainChunks.length = 0;
+              this.mainBufferedBytes = 0;
+            }
+            if (loadMonitor) await loadMonitor.maybeYield();
+          }
+        }
+      }
+
+      async finish() {
+        if (this.error) throw this.error;
+        if (this.useWorker && this.worker) {
+          await new Promise((resolve, reject) => {
+            this.doneResolve = resolve;
+            this.doneReject = reject;
+            this.worker.postMessage({ type: 'finish' });
+          });
+        } else if (this.mainEncoder) {
+          const finalBuf = this.mainEncoder.flush();
+          if (finalBuf.length > 0) {
+            this.mainChunks.push(finalBuf);
+          }
+          if (this.mainChunks.length > 0) {
+            this.mp3Blobs.push(new Blob(this.mainChunks));
+            this.mainChunks.length = 0;
+          }
+          this.mainEncoder = null;
+        }
+        const finalBlob = new Blob(this.mp3Blobs, { type: 'audio/mp3' });
+        this.mp3Blobs.length = 0;
+        return finalBlob;
+      }
+
+      abort() {
+        this.aborted = true;
+        this._cleanupWorker();
+        this.mp3Blobs.length = 0;
+        this.mainChunks.length = 0;
+        this.mainEncoder = null;
+      }
+    }
+
+    // Continuous streaming 16kHz Mono Int16 resampler with zero chunk-boundary clicks and trim support
+    class StreamingResampler {
+      constructor(srcRate, targetRate, trimStartSec, trimEndSec, chunkSize) {
+        this.srcRate = srcRate;
+        this.targetRate = targetRate;
+        this.ratio = srcRate / targetRate;
+        this.isSameRate = (srcRate === targetRate);
+        this.startSrcSample = Math.max(0, Math.floor((trimStartSec || 0) * srcRate));
+        this.endSrcSample = (trimEndSec && trimEndSec > 0) ? Math.floor(trimEndSec * srcRate) : Infinity;
+        this.srcSampleCount = 0;
+        this.nextSrcPos = this.startSrcSample;
+        this.prevVal = 0;
+        this.hasPrev = false;
+        this.chunkSize = chunkSize || (1152 * 48); // Exact multiple of MP3 frame size (72KB on Android for Kryo L2 cache)
+        this.outBuf = new Int16Array(this.chunkSize);
+        this.outPos = 0;
+        this.readyChunks = [];
+        this.totalOutputSamples = 0;
+      }
+
+      isDone() {
+        return this.srcSampleCount >= this.endSrcSample;
+      }
+
+      _pushSample(s) {
+        this.outBuf[this.outPos++] = s >= 1 ? 32767 : (s <= -1 ? -32768 : (s < 0 ? s * 32768 : s * 32767));
+        this.totalOutputSamples++;
+        if (this.outPos === this.chunkSize) {
+          this.readyChunks.push(this.outBuf);
+          this.outBuf = new Int16Array(this.chunkSize);
+          this.outPos = 0;
+        }
+      }
+
+      pushChannels(ch0, ch1, length) {
+        if (!length || length <= 0) return;
+        const chunkStart = this.srcSampleCount;
+        const chunkEnd = chunkStart + length;
+        this.srcSampleCount = chunkEnd;
+
+        const lastVal = ch1 ? (ch0[length - 1] + ch1[length - 1]) * 0.5 : ch0[length - 1];
+
+        if (chunkEnd <= this.startSrcSample || chunkStart >= this.endSrcSample) {
+          this.prevVal = lastVal;
+          this.hasPrev = true;
+          return;
+        }
+
+        const effectiveEnd = Math.min(chunkEnd, this.endSrcSample);
+
+        if (this.isSameRate) {
+          let idx = Math.max(0, Math.floor(this.nextSrcPos) - chunkStart);
+          const localEnd = Math.min(length, Math.floor(effectiveEnd) - chunkStart);
+          if (ch1) {
+            for (; idx < localEnd; idx++) {
+              this._pushSample((ch0[idx] + ch1[idx]) * 0.5);
+            }
+          } else {
+            for (; idx < localEnd; idx++) {
+              this._pushSample(ch0[idx]);
+            }
+          }
+          this.nextSrcPos = chunkStart + localEnd;
+        } else {
+          // Cross-boundary interpolation between prevVal (chunkStart - 1) and ch[0] (chunkStart)
+          if (this.hasPrev) {
+            const firstVal = ch1 ? (ch0[0] + ch1[0]) * 0.5 : ch0[0];
+            while (this.nextSrcPos < chunkStart && this.nextSrcPos < effectiveEnd) {
+              const frac = this.nextSrcPos - (chunkStart - 1);
+              this._pushSample(this.prevVal + (firstVal - this.prevVal) * frac);
+              this.nextSrcPos += this.ratio;
+            }
+          } else if (this.nextSrcPos < chunkStart) {
+            this.nextSrcPos = chunkStart;
+          }
+
+          // Interior interpolation up to (chunkEnd - 1)
+          const interiorLimit = Math.min(chunkEnd - 1, effectiveEnd);
+          const ratio = this.ratio;
+          let pos = this.nextSrcPos;
+
+          if (ch1) {
+            while (pos < interiorLimit) {
+              const lp = pos - chunkStart;
+              const i0 = Math.floor(lp);
+              const frac = lp - i0;
+              const i1 = i0 + 1;
+              const s0 = ch0[i0] + (ch0[i1] - ch0[i0]) * frac;
+              const s1 = ch1[i0] + (ch1[i1] - ch1[i0]) * frac;
+              this._pushSample((s0 + s1) * 0.5);
+              pos += ratio;
+            }
+          } else {
+            while (pos < interiorLimit) {
+              const lp = pos - chunkStart;
+              const i0 = Math.floor(lp);
+              const frac = lp - i0;
+              this._pushSample(ch0[i0] + (ch0[i0 + 1] - ch0[i0]) * frac);
+              pos += ratio;
+            }
+          }
+          this.nextSrcPos = pos;
+        }
+
+        this.prevVal = lastVal;
+        this.hasPrev = true;
+      }
+
+      flush() {
+        if (this.hasPrev && !this.isSameRate) {
+          const limit = Math.min(this.srcSampleCount, this.endSrcSample);
+          while (this.nextSrcPos < limit) {
+            this._pushSample(this.prevVal);
+            this.nextSrcPos += this.ratio;
+          }
+        }
+        if (this.outPos > 0) {
+          this.readyChunks.push(this.outBuf.slice(0, this.outPos));
+          this.outPos = 0;
+        }
+      }
+    }
+
+    // Reusable scratch buffer helper for zero-GC WebCodecs AudioData extraction
+    class AudioDataExtractor {
+      constructor() {
+        this.ch0 = null;
+        this.ch1 = null;
+        this.rawBuf = null;
+      }
+
+      extract(audioData) {
+        const frames = audioData.numberOfFrames;
+        const channels = audioData.numberOfChannels;
+        const fmt = audioData.format || 'f32-planar';
+        const isStereo = channels > 1;
+
+        if (!this.ch0 || this.ch0.length < frames) {
+          this.ch0 = new Float32Array(frames);
+        }
+        if (isStereo && (!this.ch1 || this.ch1.length < frames)) {
+          this.ch1 = new Float32Array(frames);
+        }
+
+        const ch0 = this.ch0;
+        const ch1 = isStereo ? this.ch1 : null;
+
+        if (fmt === 'f32-planar') {
+          audioData.copyTo(ch0.subarray(0, frames), { planeIndex: 0 });
+          if (ch1) audioData.copyTo(ch1.subarray(0, frames), { planeIndex: 1 });
+        } else if (fmt === 'f32') {
+          const needed = frames * channels * 4;
+          if (!this.rawBuf || this.rawBuf.byteLength < needed) this.rawBuf = new ArrayBuffer(needed);
+          const f32 = new Float32Array(this.rawBuf, 0, frames * channels);
+          audioData.copyTo(f32, { planeIndex: 0 });
+          if (ch1) {
+            for (let i = 0, j = 0; i < frames; i++, j += channels) {
+              ch0[i] = f32[j];
+              ch1[i] = f32[j + 1];
+            }
+          } else {
+            for (let i = 0; i < frames; i++) ch0[i] = f32[i];
+          }
+        } else if (fmt === 's16-planar') {
+          const needed = frames * 2;
+          if (!this.rawBuf || this.rawBuf.byteLength < needed) this.rawBuf = new ArrayBuffer(needed);
+          const s16 = new Int16Array(this.rawBuf, 0, frames);
+          audioData.copyTo(s16, { planeIndex: 0 });
+          for (let i = 0; i < frames; i++) ch0[i] = s16[i] / 32768;
+          if (ch1) {
+            audioData.copyTo(s16, { planeIndex: 1 });
+            for (let i = 0; i < frames; i++) ch1[i] = s16[i] / 32768;
+          }
+        } else if (fmt === 's16') {
+          const needed = frames * channels * 2;
+          if (!this.rawBuf || this.rawBuf.byteLength < needed) this.rawBuf = new ArrayBuffer(needed);
+          const s16 = new Int16Array(this.rawBuf, 0, frames * channels);
+          audioData.copyTo(s16, { planeIndex: 0 });
+          if (ch1) {
+            for (let i = 0, j = 0; i < frames; i++, j += channels) {
+              ch0[i] = s16[j] / 32768;
+              ch1[i] = s16[j + 1] / 32768;
+            }
+          } else {
+            for (let i = 0; i < frames; i++) ch0[i] = s16[i] / 32768;
+          }
+        } else if (fmt === 's32-planar') {
+          const needed = frames * 4;
+          if (!this.rawBuf || this.rawBuf.byteLength < needed) this.rawBuf = new ArrayBuffer(needed);
+          const s32 = new Int32Array(this.rawBuf, 0, frames);
+          audioData.copyTo(s32, { planeIndex: 0 });
+          for (let i = 0; i < frames; i++) ch0[i] = s32[i] / 2147483648;
+          if (ch1) {
+            audioData.copyTo(s32, { planeIndex: 1 });
+            for (let i = 0; i < frames; i++) ch1[i] = s32[i] / 2147483648;
+          }
+        } else if (fmt === 's32') {
+          const needed = frames * channels * 4;
+          if (!this.rawBuf || this.rawBuf.byteLength < needed) this.rawBuf = new ArrayBuffer(needed);
+          const s32 = new Int32Array(this.rawBuf, 0, frames * channels);
+          audioData.copyTo(s32, { planeIndex: 0 });
+          if (ch1) {
+            for (let i = 0, j = 0; i < frames; i++, j += channels) {
+              ch0[i] = s32[j] / 2147483648;
+              ch1[i] = s32[j + 1] / 2147483648;
+            }
+          } else {
+            for (let i = 0; i < frames; i++) ch0[i] = s32[i] / 2147483648;
+          }
+        } else if (fmt === 'u8-planar' || fmt === 'u8') {
+          const isPlanar = fmt === 'u8-planar';
+          const needed = isPlanar ? frames : frames * channels;
+          if (!this.rawBuf || this.rawBuf.byteLength < needed) this.rawBuf = new ArrayBuffer(needed);
+          const u8 = new Uint8Array(this.rawBuf, 0, needed);
+          audioData.copyTo(u8, { planeIndex: 0 });
+          if (isPlanar) {
+            for (let i = 0; i < frames; i++) ch0[i] = (u8[i] - 128) / 128;
+            if (ch1) {
+              audioData.copyTo(u8, { planeIndex: 1 });
+              for (let i = 0; i < frames; i++) ch1[i] = (u8[i] - 128) / 128;
+            }
+          } else if (ch1) {
+            for (let i = 0, j = 0; i < frames; i++, j += channels) {
+              ch0[i] = (u8[j] - 128) / 128;
+              ch1[i] = (u8[j + 1] - 128) / 128;
+            }
+          } else {
+            for (let i = 0; i < frames; i++) ch0[i] = (u8[i] - 128) / 128;
+          }
+        } else {
+          // Last-resort conversion via copyTo format option
+          audioData.copyTo(ch0.subarray(0, frames), { planeIndex: 0, format: 'f32-planar' });
+          if (ch1) audioData.copyTo(ch1.subarray(0, frames), { planeIndex: 1, format: 'f32-planar' });
+        }
+
+        return { ch0, ch1, frames };
+      }
+    }
+
+    // ---------- Container Parsers & Streaming Decoders ----------
+
+    async function probeAudioDuration(file) {
+      if (selectedFiles.length === 1 && file === selectedFile && audioDuration > 0 && isFinite(audioDuration)) {
+        return audioDuration;
+      }
+      return new Promise((resolve) => {
+        const url = URL.createObjectURL(file);
+        const a = new Audio();
+        a.preload = 'metadata';
+        let settled = false;
+        const finish = (dur) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          a.removeAttribute('src');
+          try { a.load(); } catch (e) {}
+          try { URL.revokeObjectURL(url); } catch (e) {}
+          resolve(dur);
+        };
+        const timer = setTimeout(() => finish(0), 2500);
+        a.addEventListener('loadedmetadata', () => {
+          finish(isFinite(a.duration) && a.duration > 0 ? a.duration : 0);
+        }, { once: true });
+        a.addEventListener('error', () => finish(0), { once: true });
+        a.src = url;
+      });
+    }
+
+    function readAscii(bytes, offset, len) {
+      let s = '';
+      for (let i = 0; i < len && offset + i < bytes.length; i++) {
+        s += String.fromCharCode(bytes[offset + i]);
+      }
+      return s;
+    }
+
+    // --- 1. WAV Streaming Decoder ---
+    async function parseWavHeader(file) {
+      const headBytes = new Uint8Array(await file.slice(0, Math.min(file.size, 65536)).arrayBuffer());
+      if (headBytes.length < 44) return null;
+      if (readAscii(headBytes, 0, 4) !== 'RIFF' || readAscii(headBytes, 8, 4) !== 'WAVE') return null;
+
+      const view = new DataView(headBytes.buffer, headBytes.byteOffset, headBytes.byteLength);
+      let pos = 12;
+      let fmt = null;
+      let dataOffset = -1;
+      let dataSize = 0;
+
+      while (pos + 8 <= file.size) {
+        let chunkId, chunkSize;
+        if (pos + 8 <= headBytes.length) {
+          chunkId = readAscii(headBytes, pos, 4);
+          chunkSize = view.getUint32(pos + 4, true);
+        } else {
+          const hdr = new Uint8Array(await file.slice(pos, pos + 8).arrayBuffer());
+          if (hdr.length < 8) break;
+          chunkId = readAscii(hdr, 0, 4);
+          chunkSize = new DataView(hdr.buffer).getUint32(4, true);
+        }
+
+        if (chunkId === 'fmt ') {
+          const fmtBuf = pos + 8 + chunkSize <= headBytes.length
+            ? headBytes.subarray(pos + 8, pos + 8 + chunkSize)
+            : new Uint8Array(await file.slice(pos + 8, pos + 8 + Math.min(chunkSize, 64)).arrayBuffer());
+          const fv = new DataView(fmtBuf.buffer, fmtBuf.byteOffset, fmtBuf.byteLength);
+          let audioFormat = fv.getUint16(0, true);
+          const channels = fv.getUint16(2, true);
+          const sampleRate = fv.getUint32(4, true);
+          const bitsPerSample = fv.getUint16(14, true);
+          if (audioFormat === 0xFFFE && fmtBuf.byteLength >= 26) {
+            audioFormat = fv.getUint16(24, true); // SubFormat GUID first 2 bytes (1=PCM, 3=Float)
+          }
+          fmt = { audioFormat, channels, sampleRate, bitsPerSample };
+        } else if (chunkId === 'data') {
+          dataOffset = pos + 8;
+          dataSize = Math.min(chunkSize, file.size - dataOffset);
+          break;
+        }
+        pos += 8 + chunkSize + (chunkSize & 1);
+      }
+
+      if (!fmt || dataOffset < 0 || dataSize <= 0) return null;
+      const validPcm = (fmt.audioFormat === 1 && (fmt.bitsPerSample === 8 || fmt.bitsPerSample === 16 || fmt.bitsPerSample === 24 || fmt.bitsPerSample === 32));
+      const validFloat = (fmt.audioFormat === 3 && fmt.bitsPerSample === 32);
+      if (!validPcm && !validFloat) return null;
+      if (fmt.channels < 1 || fmt.channels > 8 || fmt.sampleRate < 8000) return null;
+
+      const bytesPerFrame = fmt.channels * (fmt.bitsPerSample / 8);
+      const totalFrames = Math.floor(dataSize / bytesPerFrame);
+      const duration = totalFrames / fmt.sampleRate;
+      return { ...fmt, dataOffset, dataSize, bytesPerFrame, totalFrames, duration };
+    }
+
+    async function streamEncodeWav(file, wavInfo, options, profile, loadMonitor, onProgress) {
+      const targetSampleRate = 16000;
+      const startSec = (options.trimActive && options.trimEnd > options.trimStart)
+        ? Math.max(0, Math.min(options.trimStart, wavInfo.duration)) : 0;
+      const endSec = (options.trimActive && options.trimEnd > options.trimStart)
+        ? Math.min(wavInfo.duration, Math.max(startSec + 0.1, options.trimEnd)) : wavInfo.duration;
+      const finalDuration = Math.max(0.1, endSec - startSec);
+      const kbps = calculateBitrate(finalDuration, options.selectedMode, options.customTargetMb);
+
+      onProgress(5, `省メモリ変換中 (${kbps}kbps)...`);
+
+      const encoder = new StreamingMp3Encoder(targetSampleRate, kbps, profile);
+      await encoder.init();
+
+      try {
+        // Seek directly to start frame so pre-trim audio is never read
+        const startFrame = Math.floor(startSec * wavInfo.sampleRate);
+        const endFrame = Math.min(wavInfo.totalFrames, Math.ceil(endSec * wavInfo.sampleRate));
+        const framesToRead = Math.max(1, endFrame - startFrame);
+        const resampler = new StreamingResampler(wavInfo.sampleRate, targetSampleRate, 0, framesToRead / wavInfo.sampleRate, profile.pcmChunkFrames);
+
+        const framesPerChunk = Math.max(4096, Math.floor(profile.readChunkBytes / wavInfo.bytesPerFrame));
+        const ch0 = new Float32Array(framesPerChunk);
+        const ch1 = wavInfo.channels > 1 ? new Float32Array(framesPerChunk) : null;
+
+        let framesRead = 0;
+        const { bytesPerFrame, channels, bitsPerSample, audioFormat } = wavInfo;
+
+        while (framesRead < framesToRead) {
+          const count = Math.min(framesPerChunk, framesToRead - framesRead);
+          const byteStart = wavInfo.dataOffset + (startFrame + framesRead) * bytesPerFrame;
+          const byteEnd = byteStart + count * bytesPerFrame;
+          const raw = await file.slice(byteStart, byteEnd).arrayBuffer();
+          const view = new DataView(raw);
+
+          if (audioFormat === 1 && bitsPerSample === 16) {
+            const s16 = new Int16Array(raw);
+            if (ch1) {
+              for (let i = 0, j = 0; i < count; i++, j += channels) {
+                ch0[i] = s16[j] / 32768;
+                ch1[i] = s16[j + 1] / 32768;
+              }
+            } else {
+              for (let i = 0; i < count; i++) ch0[i] = s16[i] / 32768;
+            }
+          } else if (audioFormat === 3 && bitsPerSample === 32) {
+            const f32 = new Float32Array(raw);
+            if (ch1) {
+              for (let i = 0, j = 0; i < count; i++, j += channels) {
+                ch0[i] = f32[j];
+                ch1[i] = f32[j + 1];
+              }
+            } else {
+              for (let i = 0; i < count; i++) ch0[i] = f32[i];
+            }
+          } else if (audioFormat === 1 && bitsPerSample === 24) {
+            const u8 = new Uint8Array(raw);
+            const stride = channels * 3;
+            for (let i = 0, p = 0; i < count; i++, p += stride) {
+              let v0 = u8[p] | (u8[p + 1] << 8) | (u8[p + 2] << 16);
+              if (v0 & 0x800000) v0 |= 0xFF000000;
+              ch0[i] = v0 / 8388608;
+              if (ch1) {
+                let v1 = u8[p + 3] | (u8[p + 4] << 8) | (u8[p + 5] << 16);
+                if (v1 & 0x800000) v1 |= 0xFF000000;
+                ch1[i] = v1 / 8388608;
+              }
+            }
+          } else if (audioFormat === 1 && bitsPerSample === 8) {
+            const u8 = new Uint8Array(raw);
+            for (let i = 0, j = 0; i < count; i++, j += channels) {
+              ch0[i] = (u8[j] - 128) / 128;
+              if (ch1) ch1[i] = (u8[j + 1] - 128) / 128;
+            }
+          } else {
+            for (let i = 0; i < count; i++) {
+              const base = i * bytesPerFrame;
+              ch0[i] = view.getInt32(base, true) / 2147483648;
+              if (ch1) ch1[i] = view.getInt32(base + 4, true) / 2147483648;
+            }
+          }
+
+          resampler.pushChannels(ch0, ch1, count);
+          while (resampler.readyChunks.length > 0) {
+            await encoder.pushPcm(resampler.readyChunks.shift(), loadMonitor);
+          }
+
+          framesRead += count;
+          const pct = 5 + Math.floor((framesRead / framesToRead) * 92);
+          const throttleMsg = loadMonitor.throttled ? ' [負荷調整中]' : '';
+          onProgress(pct, `MP3(${kbps}kbps)に圧縮中...${throttleMsg}`);
+          await loadMonitor.maybeYield();
+        }
+
+        resampler.flush();
+        while (resampler.readyChunks.length > 0) {
+          await encoder.pushPcm(resampler.readyChunks.shift(), loadMonitor);
+        }
+
+        onProgress(98, 'MP3ファイルを仕上げ中...');
+        const blob = await encoder.finish();
+        return { blob, engine: 'wav-stream' };
+      } catch (err) {
+        encoder.abort();
+        throw err;
+      }
+    }
+
+    // --- 2. MP3 Frame Parser & Streaming Decoder (WebCodecs + Chunked Decode Fallback) ---
+    const MP3_BITRATES_V1_L3 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
+    const MP3_BITRATES_V2_L3 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0];
+    const MP3_SAMPLERATES = {
+      3: [44100, 48000, 32000], // MPEG 1
+      2: [22050, 24000, 16000], // MPEG 2
+      0: [11025, 12000, 8000]   // MPEG 2.5
+    };
+
+    function parseMp3FrameHeader(bytes, offset) {
+      if (offset + 4 > bytes.length) return null;
+      const b0 = bytes[offset];
+      const b1 = bytes[offset + 1];
+      if (b0 !== 0xFF || (b1 & 0xE0) !== 0xE0) return null;
+
+      const versionBits = (b1 >> 3) & 0x03;
+      const layerBits = (b1 >> 1) & 0x03;
+      if (versionBits === 1 || layerBits !== 1) return null; // Only MPEG 1/2/2.5 Layer III
+
+      const b2 = bytes[offset + 2];
+      const bitrateIdx = (b2 >> 4) & 0x0F;
+      const srIdx = (b2 >> 2) & 0x03;
+      if (bitrateIdx === 0 || bitrateIdx === 15 || srIdx === 3) return null;
+
+      const padding = (b2 >> 1) & 0x01;
+      const b3 = bytes[offset + 3];
+      const channelMode = (b3 >> 6) & 0x03;
+      const channels = (channelMode === 3) ? 1 : 2;
+
+      const sampleRate = MP3_SAMPLERATES[versionBits][srIdx];
+      const bitrateKbps = (versionBits === 3) ? MP3_BITRATES_V1_L3[bitrateIdx] : MP3_BITRATES_V2_L3[bitrateIdx];
+      const samplesPerFrame = (versionBits === 3) ? 1152 : 576;
+      const frameLen = Math.floor(((samplesPerFrame === 1152 ? 144000 : 72000) * bitrateKbps) / sampleRate) + padding;
+      if (frameLen < 16) return null;
+
+      return { versionBits, sampleRate, bitrateKbps, samplesPerFrame, channels, frameLen };
+    }
+
+    function parseXingInfo(bytes, frameOffset, hdr) {
+      const sideInfoLen = (hdr.versionBits === 3)
+        ? (hdr.channels === 1 ? 17 : 32)
+        : (hdr.channels === 1 ? 9 : 17);
+      const xingPos = frameOffset + 4 + sideInfoLen;
+      if (xingPos + 12 <= bytes.length) {
+        const tag = readAscii(bytes, xingPos, 4);
+        if (tag === 'Xing' || tag === 'Info') {
+          const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+          const flags = dv.getUint32(xingPos + 4, false);
+          let totalFrames = 0;
+          if ((flags & 1) && xingPos + 12 <= bytes.length) {
+            totalFrames = dv.getUint32(xingPos + 8, false);
+          }
+          return { isMetaFrame: true, totalFrames };
+        }
+      }
+      const vbriPos = frameOffset + 4 + 32;
+      if (vbriPos + 18 <= bytes.length && readAscii(bytes, vbriPos, 4) === 'VBRI') {
+        const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const totalFrames = dv.getUint32(vbriPos + 14, false);
+        return { isMetaFrame: true, totalFrames };
+      }
+      return { isMetaFrame: false, totalFrames: 0 };
+    }
+
+    async function inspectMp3File(file) {
+      const probeLen = Math.min(file.size, 65536);
+      let head = new Uint8Array(await file.slice(0, probeLen).arrayBuffer());
+      if (head.length < 32) return null;
+
+      let dataStart = 0;
+      // Skip ID3v2 header(s) if present
+      if (head[0] === 0x49 && head[1] === 0x44 && head[2] === 0x33) {
+        const tagSize = ((head[6] & 0x7F) << 21) | ((head[7] & 0x7F) << 14) | ((head[8] & 0x7F) << 7) | (head[9] & 0x7F);
+        const hasFooter = (head[5] & 0x10) !== 0;
+        dataStart = 10 + tagSize + (hasFooter ? 10 : 0);
+        if (dataStart >= file.size - 16) return null;
+        const scanEnd = Math.min(file.size, dataStart + 65536);
+        head = new Uint8Array(await file.slice(dataStart, scanEnd).arrayBuffer());
+      }
+
+      // Scan for 2 consecutive valid MP3 frames with matching version/sampleRate
+      const scanLimit = Math.min(head.length - 8, 32768);
+      for (let i = 0; i < scanLimit; i++) {
+        const h1 = parseMp3FrameHeader(head, i);
+        if (!h1) continue;
+        if (i + h1.frameLen + 4 > head.length) continue;
+        const h2 = parseMp3FrameHeader(head, i + h1.frameLen);
+        if (!h2 || h2.versionBits !== h1.versionBits || h2.sampleRate !== h1.sampleRate) continue;
+
+        const xing = parseXingInfo(head, i, h1);
+        const firstAudioOffset = dataStart + i + (xing.isMetaFrame ? h1.frameLen : 0);
+        const audioBytes = Math.max(0, file.size - firstAudioOffset);
+        let estDuration = 0;
+        if (xing.totalFrames > 0) {
+          estDuration = (xing.totalFrames * h1.samplesPerFrame) / h1.sampleRate;
+        } else if (h1.bitrateKbps > 0) {
+          estDuration = (audioBytes * 8) / (h1.bitrateKbps * 1000);
+        }
+        return {
+          firstAudioOffset,
+          sampleRate: h1.sampleRate,
+          channels: h1.channels,
+          samplesPerFrame: h1.samplesPerFrame,
+          versionBits: h1.versionBits,
+          estDuration
+        };
+      }
+      return null;
+    }
+
+    async function streamEncodeMp3WebCodecs(file, mp3Info, totalDuration, options, profile, loadMonitor, onProgress) {
+      if (typeof AudioDecoder === 'undefined' || typeof EncodedAudioChunk === 'undefined') return null;
+
+      const config = {
+        codec: 'mp3',
+        sampleRate: mp3Info.sampleRate,
+        numberOfChannels: mp3Info.channels
+      };
+      let support = null;
+      try {
+        support = await AudioDecoder.isConfigSupported(config);
+      } catch (e) {
+        return null;
+      }
+      if (!support || !support.supported) return null;
+
+      const targetSampleRate = 16000;
+      const startSec = (options.trimActive && options.trimEnd > options.trimStart)
+        ? Math.max(0, Math.min(options.trimStart, totalDuration)) : 0;
+      const endSec = (options.trimActive && options.trimEnd > options.trimStart)
+        ? Math.min(totalDuration, Math.max(startSec + 0.1, options.trimEnd)) : totalDuration;
+      const finalDuration = Math.max(0.1, endSec - startSec);
+      const kbps = calculateBitrate(finalDuration, options.selectedMode, options.customTargetMb);
+
+      onProgress(4, `省メモリ変換中 (${kbps}kbps)...`);
+
+      const encoder = new StreamingMp3Encoder(targetSampleRate, kbps, profile);
+      await encoder.init();
+
+      const extractor = new AudioDataExtractor();
+      let resampler = null;
+      let decoderError = null;
+      let decodedFrames = 0;
+      let trimOffsetSec = 0;
+
+      const decoder = new AudioDecoder({
+        output: (audioData) => {
+          try {
+            if (!resampler) {
+              // Trim relative to the first frame we actually fed into the decoder
+              const relStart = Math.max(0, startSec - trimOffsetSec);
+              const relEnd = options.trimActive ? Math.max(relStart + 0.1, endSec - trimOffsetSec) : 0;
+              resampler = new StreamingResampler(audioData.sampleRate, targetSampleRate, relStart, relEnd, profile.pcmChunkFrames);
+            }
+            const { ch0, ch1, frames } = extractor.extract(audioData);
+            resampler.pushChannels(ch0, ch1, frames);
+            decodedFrames++;
+          } catch (ex) {
+            decoderError = ex;
+          } finally {
+            audioData.close();
+          }
+        },
+        error: (err) => {
+          decoderError = err || new Error('MP3デコードエラー');
+        }
+      });
+
+      try {
+        decoder.configure(config);
+
+        const chunkBytes = profile.readChunkBytes;
+        let fileOffset = mp3Info.firstAudioOffset;
+        const fileEnd = file.size;
+        const totalBytesToScan = Math.max(1, fileEnd - fileOffset);
+        let leftover = new Uint8Array(0);
+        let currentTimeSec = 0;
+        let fedStarted = false;
+        let prevFrame1 = null;
+        let prevFrame2 = null;
+
+        const drainPcm = async () => {
+          if (!resampler) return;
+          while (resampler.readyChunks.length > 0) {
+            await encoder.pushPcm(resampler.readyChunks.shift(), loadMonitor);
+          }
+        };
+
+        while (fileOffset < fileEnd) {
+          if (decoderError) throw decoderError;
+          const readEnd = Math.min(fileOffset + chunkBytes, fileEnd);
+          const raw = new Uint8Array(await file.slice(fileOffset, readEnd).arrayBuffer());
+          fileOffset = readEnd;
+
+          let buf;
+          if (leftover.length > 0) {
+            buf = new Uint8Array(leftover.length + raw.length);
+            buf.set(leftover, 0);
+            buf.set(raw, leftover.length);
+            leftover = new Uint8Array(0);
+          } else {
+            buf = raw;
+          }
+
+          let pos = 0;
+          let stopReading = false;
+
+          while (pos + 4 <= buf.length) {
+            const hdr = parseMp3FrameHeader(buf, pos);
+            if (!hdr) {
+              // Stop at trailing ID3v1 tag ('TAG') near EOF
+              if (fileOffset >= fileEnd && pos + 3 <= buf.length &&
+                  buf[pos] === 0x54 && buf[pos + 1] === 0x41 && buf[pos + 2] === 0x47 &&
+                  (buf.length - pos) <= 128) {
+                pos = buf.length;
+                break;
+              }
+              pos++;
+              continue;
+            }
+            if (pos + hdr.frameLen > buf.length) {
+              break; // Wait for next read chunk
+            }
+
+            const frameDur = hdr.samplesPerFrame / hdr.sampleRate;
+            const frameEndTime = currentTimeSec + frameDur;
+
+            if (options.trimActive && currentTimeSec > endSec + 0.15) {
+              stopReading = true;
+              break;
+            }
+
+            const frameBytes = buf.subarray(pos, pos + hdr.frameLen);
+
+            if (!options.trimActive || frameEndTime >= startSec) {
+              if (!fedStarted) {
+                fedStarted = true;
+                // Feed up to 2 priming frames for MP3 bit reservoir continuity
+                if (prevFrame1) {
+                  trimOffsetSec = prevFrame1.time;
+                  decoder.decode(new EncodedAudioChunk({
+                    type: 'key',
+                    timestamp: Math.round(prevFrame1.time * 1e6),
+                    data: prevFrame1.data
+                  }));
+                  if (prevFrame2) {
+                    decoder.decode(new EncodedAudioChunk({
+                      type: 'key',
+                      timestamp: Math.round(prevFrame2.time * 1e6),
+                      data: prevFrame2.data
+                    }));
+                  }
+                } else {
+                  trimOffsetSec = currentTimeSec;
+                }
+                prevFrame1 = null;
+                prevFrame2 = null;
+              }
+
+              decoder.decode(new EncodedAudioChunk({
+                type: 'key',
+                timestamp: Math.round(currentTimeSec * 1e6),
+                data: frameBytes
+              }));
+            } else {
+              // Keep rolling 2 priming frames (copied safely since buf will be released)
+              prevFrame1 = prevFrame2;
+              prevFrame2 = { time: currentTimeSec, data: frameBytes.slice() };
+            }
+
+            currentTimeSec = frameEndTime;
+            pos += hdr.frameLen;
+
+            // Strict backpressure on Qualcomm MediaCodec & encoder queues to prevent Android buffer stall / OOM
+            if (decoder.decodeQueueSize >= profile.maxDecodeQueue || (resampler && resampler.readyChunks.length >= 2)) {
+              let spins = 0;
+              const targetQ = Math.max(2, Math.floor(profile.maxDecodeQueue / 2));
+              do {
+                await drainPcm();
+                await loadMonitor.maybeYield(true);
+                if (decoderError) throw decoderError;
+                spins++;
+              } while (decoder.decodeQueueSize > targetQ && spins < 40);
+            }
+          }
+
+          if (stopReading) break;
+
+          if (pos < buf.length) {
+            leftover = buf.slice(pos);
+          }
+
+          await drainPcm();
+          const progressRatio = options.trimActive
+            ? Math.min(1, Math.max(0, (currentTimeSec - startSec) / finalDuration))
+            : Math.min(1, (fileOffset - mp3Info.firstAudioOffset) / totalBytesToScan);
+          const pct = 4 + Math.floor(progressRatio * 92);
+          const throttleMsg = loadMonitor.throttled ? ' [負荷調整中]' : '';
+          onProgress(pct, `MP3(${kbps}kbps)に圧縮中...${throttleMsg}`);
+          await loadMonitor.maybeYield();
+        }
+
+        await decoder.flush();
+        decoder.close();
+        if (decoderError) throw decoderError;
+        if (!resampler || decodedFrames === 0) {
+          throw new Error('MP3ストリームのデコード結果が空です');
+        }
+
+        resampler.flush();
+        await drainPcm();
+
+        onProgress(98, 'MP3ファイルを仕上げ中...');
+        const blob = await encoder.finish();
+        return { blob, engine: 'mp3-webcodecs' };
+      } catch (err) {
+        try { if (decoder.state !== 'closed') decoder.close(); } catch (e) {}
+        encoder.abort();
+        throw err;
+      }
+    }
+
+    // Safari / non-WebCodecs fallback: decode MP3 in ~35s frame-aligned chunks (max ~15MB RAM per chunk)
+    async function streamEncodeMp3Chunked(file, mp3Info, totalDuration, options, profile, loadMonitor, onProgress) {
+      const targetSampleRate = 16000;
+      const startSec = (options.trimActive && options.trimEnd > options.trimStart)
+        ? Math.max(0, Math.min(options.trimStart, totalDuration)) : 0;
+      const endSec = (options.trimActive && options.trimEnd > options.trimStart)
+        ? Math.min(totalDuration, Math.max(startSec + 0.1, options.trimEnd)) : totalDuration;
+      const finalDuration = Math.max(0.1, endSec - startSec);
+      const kbps = calculateBitrate(finalDuration, options.selectedMode, options.customTargetMb);
+
+      onProgress(4, `省メモリ分割変換中 (${kbps}kbps)...`);
+
+      const encoder = new StreamingMp3Encoder(targetSampleRate, kbps, profile);
+      await encoder.init();
+
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      let ctx = null;
+      try {
+        ctx = new AudioContextClass({ sampleRate: targetSampleRate, latencyHint: 'playback' });
+      } catch (e) {
+        try { ctx = new AudioContextClass({ sampleRate: targetSampleRate }); } catch (e2) {}
+      }
+      if (!ctx) ctx = new AudioContextClass();
+
+      try {
+        const segmentDurationTarget = profile.isLowMem ? 25 : 40; // seconds per chunk
+        const readChunkBytes = profile.readChunkBytes;
+        let fileOffset = mp3Info.firstAudioOffset;
+        const fileEnd = file.size;
+        const totalBytesToScan = Math.max(1, fileEnd - fileOffset);
+        let leftover = new Uint8Array(0);
+        let currentTimeSec = 0;
+
+        let segFrames = [];
+        let segBytes = 0;
+        let segStartSec = 0;
+        let segDur = 0;
+        let resampler = null;
+
+        const processSegment = async () => {
+          if (segFrames.length === 0) return;
+          const segBuf = new Uint8Array(segBytes);
+          let p = 0;
+          for (let i = 0; i < segFrames.length; i++) {
+            segBuf.set(segFrames[i], p);
+            p += segFrames[i].length;
+          }
+          segFrames.length = 0;
+          segBytes = 0;
+
+          let decoded = await new Promise((resolve, reject) => {
+            let done = false;
+            const ok = (r) => { if (!done) { done = true; resolve(r); } };
+            const ng = (e) => { if (!done) { done = true; reject(e || new Error('MP3チャンク展開失敗')); } };
+            try {
+              const pr = ctx.decodeAudioData(segBuf.buffer, ok, ng);
+              if (pr && typeof pr.then === 'function') pr.then(ok).catch(ng);
+            } catch (e) { ng(e); }
+          });
+
+          if (!resampler) {
+            const relStart = options.trimActive ? Math.max(0, startSec - segStartSec) : 0;
+            const relEnd = options.trimActive ? Math.max(relStart + 0.1, endSec - segStartSec) : 0;
+            resampler = new StreamingResampler(decoded.sampleRate, targetSampleRate, relStart, relEnd, profile.pcmChunkFrames);
+          }
+
+          const ch0 = decoded.getChannelData(0);
+          const ch1 = decoded.numberOfChannels > 1 ? decoded.getChannelData(1) : null;
+          resampler.pushChannels(ch0, ch1, decoded.length);
+          decoded = null;
+
+          while (resampler.readyChunks.length > 0) {
+            await encoder.pushPcm(resampler.readyChunks.shift(), loadMonitor);
+          }
+          await loadMonitor.maybeYield(true);
+        };
+
+        while (fileOffset < fileEnd) {
+          const readEnd = Math.min(fileOffset + readChunkBytes, fileEnd);
+          const raw = new Uint8Array(await file.slice(fileOffset, readEnd).arrayBuffer());
+          fileOffset = readEnd;
+
+          let buf;
+          if (leftover.length > 0) {
+            buf = new Uint8Array(leftover.length + raw.length);
+            buf.set(leftover, 0);
+            buf.set(raw, leftover.length);
+            leftover = new Uint8Array(0);
+          } else {
+            buf = raw;
+          }
+
+          let pos = 0;
+          let stopReading = false;
+
+          while (pos + 4 <= buf.length) {
+            const hdr = parseMp3FrameHeader(buf, pos);
+            if (!hdr) {
+              if (fileOffset >= fileEnd && pos + 3 <= buf.length &&
+                  buf[pos] === 0x54 && buf[pos + 1] === 0x41 && buf[pos + 2] === 0x47 &&
+                  (buf.length - pos) <= 128) {
+                pos = buf.length;
+                break;
+              }
+              pos++;
+              continue;
+            }
+            if (pos + hdr.frameLen > buf.length) break;
+
+            const frameDur = hdr.samplesPerFrame / hdr.sampleRate;
+            const frameEndTime = currentTimeSec + frameDur;
+
+            if (options.trimActive && currentTimeSec > endSec + 0.2) {
+              stopReading = true;
+              break;
+            }
+
+            if (!options.trimActive || frameEndTime >= startSec) {
+              if (segFrames.length === 0) segStartSec = currentTimeSec;
+              segFrames.push(buf.slice(pos, pos + hdr.frameLen));
+              segBytes += hdr.frameLen;
+              segDur += frameDur;
+
+              if (segDur >= segmentDurationTarget) {
+                await processSegment();
+                segDur = 0;
+              }
+            }
+
+            currentTimeSec = frameEndTime;
+            pos += hdr.frameLen;
+          }
+
+          if (stopReading) break;
+          if (pos < buf.length) leftover = buf.slice(pos);
+
+          const ratio = options.trimActive
+            ? Math.min(1, Math.max(0, (currentTimeSec - startSec) / finalDuration))
+            : Math.min(1, (fileOffset - mp3Info.firstAudioOffset) / totalBytesToScan);
+          const pct = 4 + Math.floor(ratio * 92);
+          onProgress(pct, `MP3(${kbps}kbps)に圧縮中...`);
+          await loadMonitor.maybeYield();
+        }
+
+        await processSegment();
+        if (!resampler) throw new Error('MP3チャンクのデコードに失敗しました');
+
+        resampler.flush();
+        while (resampler.readyChunks.length > 0) {
+          await encoder.pushPcm(resampler.readyChunks.shift(), loadMonitor);
+        }
+
+        onProgress(98, 'MP3ファイルを仕上げ中...');
+        const blob = await encoder.finish();
+        return { blob, engine: 'mp3-chunk' };
+      } catch (err) {
+        encoder.abort();
+        throw err;
+      } finally {
+        try { ctx.close(); } catch (e) {}
+      }
+    }
+
+    // --- 3. MP4 / M4A / MOV Lightweight Parser + WebCodecs Streaming Decoder ---
+    function findMp4Boxes(bytes, start, end, targetType) {
+      const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const found = [];
+      let pos = start;
+      while (pos + 8 <= end) {
+        let size = dv.getUint32(pos, false);
+        const type = readAscii(bytes, pos + 4, 4);
+        let headerSize = 8;
+        if (size === 1) {
+          if (pos + 16 > end) break;
+          size = dv.getUint32(pos + 8, false) * 4294967296 + dv.getUint32(pos + 12, false);
+          headerSize = 16;
+        } else if (size === 0) {
+          size = end - pos;
+        }
+        if (size < headerSize || pos + size > end) break;
+        if (type === targetType) {
+          found.push({ start: pos + headerSize, end: pos + size });
+        }
+        pos += size;
+      }
+      return found;
+    }
+
+    function parseEsdsDescriptor(bytes, start, end) {
+      let pos = start + 4; // skip version + flags
+      let objectTypeIndication = 0;
+      let asc = null;
+
+      function readLen() {
+        let len = 0;
+        for (let i = 0; i < 4 && pos < end; i++) {
+          const b = bytes[pos++];
+          len = (len << 7) | (b & 0x7F);
+          if ((b & 0x80) === 0) break;
+        }
+        return len;
+      }
+
+      while (pos + 2 < end) {
+        const tag = bytes[pos++];
+        const len = readLen();
+        if (tag === 0x03) { // ES_DescrTag
+          pos += 2; // ES_ID
+          const flags = bytes[pos++];
+          if (flags & 0x80) pos += 2; // streamDependenceFlag
+          if (flags & 0x40) { const ulen = bytes[pos++]; pos += ulen; } // URL_Flag
+          if (flags & 0x20) pos += 2; // OCRstreamFlag
+        } else if (tag === 0x04) { // DecoderConfigDescrTag
+          objectTypeIndication = bytes[pos++];
+          pos += 12; // streamType(1) + bufferSizeDB(3) + maxBitrate(4) + avgBitrate(4)
+        } else if (tag === 0x05) { // DecSpecificInfoTag (AudioSpecificConfig)
+          asc = bytes.slice(pos, Math.min(pos + len, end));
+          break;
+        } else {
+          pos += len;
+        }
+      }
+      return { objectTypeIndication, asc };
+    }
+
+    async function parseMp4AudioTrack(file) {
+      if (typeof AudioDecoder === 'undefined' || typeof EncodedAudioChunk === 'undefined') return null;
+
+      const head = new Uint8Array(await file.slice(0, Math.min(file.size, 32)).arrayBuffer());
+      if (head.length < 12 || readAscii(head, 4, 4) !== 'ftyp') return null;
+
+      // Scan top-level boxes via tiny slice reads to locate 'moov' without reading 'mdat'
+      let pos = 0;
+      let moovOffset = -1;
+      let moovSize = 0;
+      while (pos + 8 <= file.size) {
+        const hdr = new Uint8Array(await file.slice(pos, Math.min(pos + 16, file.size)).arrayBuffer());
+        if (hdr.length < 8) break;
+        const dv = new DataView(hdr.buffer);
+        let size = dv.getUint32(0, false);
+        const type = readAscii(hdr, 4, 4);
+        let headerSize = 8;
+        if (size === 1) {
+          if (hdr.length < 16) break;
+          size = dv.getUint32(8, false) * 4294967296 + dv.getUint32(12, false);
+          headerSize = 16;
+        } else if (size === 0) {
+          size = file.size - pos;
+        }
+        if (size < headerSize || pos + size > file.size) break;
+        if (type === 'moov') {
+          moovOffset = pos + headerSize;
+          moovSize = size - headerSize;
+          break;
+        }
+        pos += size;
+      }
+
+      if (moovOffset < 0 || moovSize <= 0 || moovSize > 32 * 1024 * 1024) return null;
+
+      const moovBytes = new Uint8Array(await file.slice(moovOffset, moovOffset + moovSize).arrayBuffer());
+      const dv = new DataView(moovBytes.buffer);
+      const traks = findMp4Boxes(moovBytes, 0, moovBytes.length, 'trak');
+
+      for (const trak of traks) {
+        const mdia = findMp4Boxes(moovBytes, trak.start, trak.end, 'mdia')[0];
+        if (!mdia) continue;
+        const hdlr = findMp4Boxes(moovBytes, mdia.start, mdia.end, 'hdlr')[0];
+        if (!hdlr || hdlr.start + 12 > hdlr.end) continue;
+        if (readAscii(moovBytes, hdlr.start + 8, 4) !== 'soun') continue;
+
+        const mdhd = findMp4Boxes(moovBytes, mdia.start, mdia.end, 'mdhd')[0];
+        if (!mdhd) continue;
+        const mdhdVer = moovBytes[mdhd.start];
+        const timescale = mdhdVer === 1
+          ? dv.getUint32(mdhd.start + 20, false)
+          : dv.getUint32(mdhd.start + 12, false);
+        const rawDur = mdhdVer === 1
+          ? (dv.getUint32(mdhd.start + 24, false) * 4294967296 + dv.getUint32(mdhd.start + 28, false))
+          : dv.getUint32(mdhd.start + 16, false);
+        if (!timescale) continue;
+
+        const minf = findMp4Boxes(moovBytes, mdia.start, mdia.end, 'minf')[0];
+        if (!minf) continue;
+        const stbl = findMp4Boxes(moovBytes, minf.start, minf.end, 'stbl')[0];
+        if (!stbl) continue;
+
+        const stsd = findMp4Boxes(moovBytes, stbl.start, stbl.end, 'stsd')[0];
+        const stts = findMp4Boxes(moovBytes, stbl.start, stbl.end, 'stts')[0];
+        const stsc = findMp4Boxes(moovBytes, stbl.start, stbl.end, 'stsc')[0];
+        const stsz = findMp4Boxes(moovBytes, stbl.start, stbl.end, 'stsz')[0];
+        const stco = findMp4Boxes(moovBytes, stbl.start, stbl.end, 'stco')[0];
+        const co64 = findMp4Boxes(moovBytes, stbl.start, stbl.end, 'co64')[0];
+        if (!stsd || !stts || !stsc || !stsz || (!stco && !co64)) continue;
+
+        // Parse stsd first audio sample entry (mp4a)
+        const entryStart = stsd.start + 8;
+        if (entryStart + 36 > stsd.end) continue;
+        const entrySize = dv.getUint32(entryStart, false);
+        const entryType = readAscii(moovBytes, entryStart + 4, 4);
+        if (entryType !== 'mp4a') continue;
+
+        const channelCount = dv.getUint16(entryStart + 24, false) || 2;
+        const sampleRate = dv.getUint16(entryStart + 32, false) || timescale;
+
+        // Search esds box inside mp4a (supports QuickTime sound version 0/1/2 header lengths)
+        let esdsBox = null;
+        const ver = dv.getUint16(entryStart + 16, false);
+        const childStart = entryStart + (ver === 1 ? 52 : (ver === 2 ? 72 : 36));
+        if (childStart < entryStart + entrySize) {
+          esdsBox = findMp4Boxes(moovBytes, childStart, Math.min(entryStart + entrySize, stsd.end), 'esds')[0];
+        }
+        if (!esdsBox) {
+          esdsBox = findMp4Boxes(moovBytes, entryStart + 36, Math.min(entryStart + entrySize, stsd.end), 'esds')[0];
+        }
+        if (!esdsBox) continue;
+
+        const { objectTypeIndication, asc } = parseEsdsDescriptor(moovBytes, esdsBox.start, esdsBox.end);
+        let codecCandidates = [];
+        if (objectTypeIndication === 0x40 && asc && asc.length >= 2) {
+          const aot = (asc[0] >> 3) & 0x1F;
+          codecCandidates.push(`mp4a.40.${aot || 2}`);
+          if (aot !== 2) codecCandidates.push('mp4a.40.2');
+        } else if (objectTypeIndication === 0x69 || objectTypeIndication === 0x6B) {
+          codecCandidates.push('mp3');
+        } else {
+          codecCandidates.push('mp4a.40.2');
+        }
+
+        let supportedConfig = null;
+        for (const codec of codecCandidates) {
+          const cfg = { codec, sampleRate, numberOfChannels: channelCount };
+          if (codec.startsWith('mp4a') && asc && asc.length >= 2) {
+            cfg.description = asc;
+          }
+          try {
+            const res = await AudioDecoder.isConfigSupported(cfg);
+            if (res && res.supported) {
+              supportedConfig = cfg;
+              break;
+            }
+          } catch (e) {}
+        }
+        if (!supportedConfig) continue;
+
+        // Parse stsz (sample sizes)
+        const fixedSampleSize = dv.getUint32(stsz.start + 4, false);
+        const sampleCount = dv.getUint32(stsz.start + 8, false);
+        if (sampleCount === 0) continue;
+        let sampleSizes = null;
+        if (fixedSampleSize === 0) {
+          sampleSizes = new Uint32Array(sampleCount);
+          for (let i = 0; i < sampleCount; i++) {
+            sampleSizes[i] = dv.getUint32(stsz.start + 12 + i * 4, false);
+          }
+        }
+
+        // Parse stco / co64 (chunk offsets)
+        let chunkOffsets;
+        if (stco) {
+          const count = dv.getUint32(stco.start + 4, false);
+          chunkOffsets = new Float64Array(count);
+          for (let i = 0; i < count; i++) chunkOffsets[i] = dv.getUint32(stco.start + 8 + i * 4, false);
+        } else {
+          const count = dv.getUint32(co64.start + 4, false);
+          chunkOffsets = new Float64Array(count);
+          for (let i = 0; i < count; i++) {
+            const o = co64.start + 8 + i * 8;
+            chunkOffsets[i] = dv.getUint32(o, false) * 4294967296 + dv.getUint32(o + 4, false);
+          }
+        }
+
+        // Parse stsc (sample-to-chunk runs)
+        const stscCount = dv.getUint32(stsc.start + 4, false);
+        const stscRuns = [];
+        for (let i = 0; i < stscCount; i++) {
+          const o = stsc.start + 8 + i * 12;
+          stscRuns.push({
+            firstChunk: dv.getUint32(o, false),
+            samplesPerChunk: dv.getUint32(o + 4, false)
+          });
+        }
+
+        // Parse stts (sample durations)
+        const sttsCount = dv.getUint32(stts.start + 4, false);
+        const sttsRuns = [];
+        let totalTicks = 0;
+        for (let i = 0; i < sttsCount; i++) {
+          const o = stts.start + 8 + i * 8;
+          const cnt = dv.getUint32(o, false);
+          const delta = dv.getUint32(o + 4, false);
+          sttsRuns.push({ count: cnt, delta });
+          totalTicks += cnt * delta;
+        }
+
+        const duration = totalTicks > 0 ? (totalTicks / timescale) : (rawDur / timescale);
+        return {
+          config: supportedConfig,
+          timescale,
+          duration,
+          sampleCount,
+          fixedSampleSize,
+          sampleSizes,
+          chunkOffsets,
+          stscRuns,
+          sttsRuns
+        };
+      }
+      return null;
+    }
+
+    async function streamEncodeMp4WebCodecs(file, track, options, profile, loadMonitor, onProgress) {
+      const targetSampleRate = 16000;
+      const startSec = (options.trimActive && options.trimEnd > options.trimStart)
+        ? Math.max(0, Math.min(options.trimStart, track.duration)) : 0;
+      const endSec = (options.trimActive && options.trimEnd > options.trimStart)
+        ? Math.min(track.duration, Math.max(startSec + 0.1, options.trimEnd)) : track.duration;
+      const finalDuration = Math.max(0.1, endSec - startSec);
+      const kbps = calculateBitrate(finalDuration, options.selectedMode, options.customTargetMb);
+
+      onProgress(4, `省メモリ変換中 (${kbps}kbps)...`);
+
+      const encoder = new StreamingMp3Encoder(targetSampleRate, kbps, profile);
+      await encoder.init();
+
+      const extractor = new AudioDataExtractor();
+      let resampler = null;
+      let decoderError = null;
+      let decodedFrames = 0;
+      let trimOffsetSec = 0;
+
+      const decoder = new AudioDecoder({
+        output: (audioData) => {
+          try {
+            if (!resampler) {
+              const relStart = Math.max(0, startSec - trimOffsetSec);
+              const relEnd = options.trimActive ? Math.max(relStart + 0.1, endSec - trimOffsetSec) : 0;
+              resampler = new StreamingResampler(audioData.sampleRate, targetSampleRate, relStart, relEnd, profile.pcmChunkFrames);
+            }
+            const { ch0, ch1, frames } = extractor.extract(audioData);
+            resampler.pushChannels(ch0, ch1, frames);
+            decodedFrames++;
+          } catch (ex) {
+            decoderError = ex;
+          } finally {
+            audioData.close();
+          }
+        },
+        error: (err) => {
+          decoderError = err || new Error('MP4/M4Aデコードエラー');
+        }
+      });
+
+      try {
+        decoder.configure(track.config);
+
+        const drainPcm = async () => {
+          if (!resampler) return;
+          while (resampler.readyChunks.length > 0) {
+            await encoder.pushPcm(resampler.readyChunks.shift(), loadMonitor);
+          }
+        };
+
+        // Iterate chunk-by-chunk, reading only active chunks via file.slice()
+        const numChunks = track.chunkOffsets.length;
+        const stscRuns = track.stscRuns;
+        const sttsRuns = track.sttsRuns;
+        let stscIdx = 0;
+        let sttsIdx = 0;
+        let sttsRemain = sttsRuns.length > 0 ? sttsRuns[0].count : 0;
+        let currentDelta = sttsRuns.length > 0 ? sttsRuns[0].delta : 1024;
+
+        let sampleIdx = 0;
+        let currentTick = 0;
+        const startTick = Math.floor(startSec * track.timescale);
+        const endTick = Math.ceil((endSec + 0.15) * track.timescale);
+        let fedStarted = false;
+
+        for (let c = 0; c < numChunks && sampleIdx < track.sampleCount; c++) {
+          if (decoderError) throw decoderError;
+          if (stscIdx + 1 < stscRuns.length && (c + 1) >= stscRuns[stscIdx + 1].firstChunk) {
+            stscIdx++;
+          }
+          const samplesInChunk = Math.min(stscRuns[stscIdx].samplesPerChunk, track.sampleCount - sampleIdx);
+
+          // Pre-compute sample timings and total byte size of this MP4 chunk
+          let chunkTotalBytes = 0;
+          let chunkTicks = 0;
+          const sampleDeltas = new Uint32Array(samplesInChunk);
+          for (let s = 0; s < samplesInChunk; s++) {
+            chunkTotalBytes += track.fixedSampleSize > 0 ? track.fixedSampleSize : track.sampleSizes[sampleIdx + s];
+            while (sttsRemain === 0 && sttsIdx + 1 < sttsRuns.length) {
+              sttsIdx++;
+              sttsRemain = sttsRuns[sttsIdx].count;
+              currentDelta = sttsRuns[sttsIdx].delta;
+            }
+            sampleDeltas[s] = currentDelta;
+            chunkTicks += currentDelta;
+            if (sttsRemain > 0) sttsRemain--;
+          }
+
+          const chunkEndTick = currentTick + chunkTicks;
+          // Skip chunks completely before trim start (allow 1 priming chunk right before start)
+          if (options.trimActive && chunkEndTick < startTick - currentDelta * 2) {
+            currentTick = chunkEndTick;
+            sampleIdx += samplesInChunk;
+            continue;
+          }
+          if (options.trimActive && currentTick > endTick) {
+            break;
+          }
+
+          // Read MP4 chunk in bounded sub-slices (handles single-chunk 100MB+ MP4/M4A files safely on low-RAM Android)
+          let chunkFileOffset = track.chunkOffsets[c];
+          let s = 0;
+          const maxSliceBytes = profile.readChunkBytes;
+
+          while (s < samplesInChunk) {
+            if (decoderError) throw decoderError;
+            let subStart = s;
+            let subBytes = 0;
+            while (s < samplesInChunk) {
+              const sz = track.fixedSampleSize > 0 ? track.fixedSampleSize : track.sampleSizes[sampleIdx + s];
+              if (subBytes > 0 && subBytes + sz > maxSliceBytes) break;
+              subBytes += sz;
+              s++;
+            }
+
+            const chunkData = new Uint8Array(await file.slice(chunkFileOffset, chunkFileOffset + subBytes).arrayBuffer());
+            chunkFileOffset += subBytes;
+            let localBytePos = 0;
+
+            for (let k = subStart; k < s; k++) {
+              const sz = track.fixedSampleSize > 0 ? track.fixedSampleSize : track.sampleSizes[sampleIdx + k];
+              const sDelta = sampleDeltas[k];
+              const sTimeSec = currentTick / track.timescale;
+
+              if (!options.trimActive || (currentTick + sDelta * 2 >= startTick && currentTick <= endTick)) {
+                if (!fedStarted) {
+                  fedStarted = true;
+                  trimOffsetSec = sTimeSec;
+                }
+                decoder.decode(new EncodedAudioChunk({
+                  type: 'key',
+                  timestamp: Math.round(sTimeSec * 1e6),
+                  duration: Math.round((sDelta / track.timescale) * 1e6),
+                  data: chunkData.subarray(localBytePos, localBytePos + sz)
+                }));
+              }
+
+              localBytePos += sz;
+              currentTick += sDelta;
+
+              if (decoder.decodeQueueSize >= profile.maxDecodeQueue || (resampler && resampler.readyChunks.length >= 2)) {
+                let spins = 0;
+                const targetQ = Math.max(2, Math.floor(profile.maxDecodeQueue / 2));
+                do {
+                  await drainPcm();
+                  await loadMonitor.maybeYield(true);
+                  if (decoderError) throw decoderError;
+                  spins++;
+                } while (decoder.decodeQueueSize > targetQ && spins < 40);
+              }
+            }
+
+            await drainPcm();
+            const curSecMid = currentTick / track.timescale;
+            const ratioMid = options.trimActive
+              ? Math.min(1, Math.max(0, (curSecMid - startSec) / finalDuration))
+              : Math.min(1, (sampleIdx + s) / track.sampleCount);
+            const pctMid = 4 + Math.floor(ratioMid * 92);
+            const throttleMid = loadMonitor.throttled ? ' [負荷調整中]' : '';
+            onProgress(pctMid, `MP3(${kbps}kbps)に圧縮中...${throttleMid}`);
+            await loadMonitor.maybeYield();
+          }
+
+          sampleIdx += samplesInChunk;
+        }
+
+        await decoder.flush();
+        decoder.close();
+        if (decoderError) throw decoderError;
+        if (!resampler || decodedFrames === 0) {
+          throw new Error('MP4/M4Aストリームのデコード結果が空です');
+        }
+
+        resampler.flush();
+        await drainPcm();
+
+        onProgress(98, 'MP3ファイルを仕上げ中...');
+        const blob = await encoder.finish();
+        return { blob, engine: 'mp4-webcodecs' };
+      } catch (err) {
+        try { if (decoder.state !== 'closed') decoder.close(); } catch (e) {}
+        encoder.abort();
+        throw err;
+      }
+    }
+
+    // --- 4. Universal Safe Fallback (Low-Memory AudioContext + Streaming PCM Encoder) ---
+    async function fallbackEncodeAudioContext(file, options, profile, loadMonitor, onProgress) {
+      onProgress(2, 'ファイルを読み込み中...');
+
+      let fileBuffer = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onprogress = (e) => {
+          if (e.lengthComputable && e.total > 0) {
+            const p = Math.min(10, Math.floor((e.loaded / e.total) * 10));
+            onProgress(p, 'ファイルを読み込み中...');
+          }
+        };
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsArrayBuffer(file);
+      });
+
+      onProgress(10, '音声波形を展開中...');
+      let decodeElapsedSec = 0;
+      let currentProgress = 10;
+      const decodeTimer = setInterval(() => {
+        decodeElapsedSec += 0.5;
+        if (currentProgress < 20) {
+          const delta = (20.5 - currentProgress) * 0.08;
+          currentProgress = Math.min(20, currentProgress + Math.max(0.05, delta));
+          const notice = decodeElapsedSec > 4 ? ' (省メモリ展開中...)' : '';
+          onProgress(Math.floor(currentProgress), `音声波形を展開中...${notice}`);
+        }
+      }, 500);
+
+      const targetSampleRate = 16000;
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      // On mobile / low-memory / large files, request 16kHz AudioContext to reduce decoded PCM RAM by ~66%
+      const useLowMemRate = profile.isLowMem || profile.isMobile || file.size > 15 * 1024 * 1024;
+      let tempAudioCtx = null;
+      if (useLowMemRate) {
+        try { tempAudioCtx = new AudioContextClass({ sampleRate: targetSampleRate, latencyHint: 'playback' }); } catch (e) {}
+        if (!tempAudioCtx) {
+          try { tempAudioCtx = new AudioContextClass({ sampleRate: targetSampleRate }); } catch (e) {}
+        }
+      }
+      if (!tempAudioCtx) {
+        try { tempAudioCtx = new AudioContextClass({ latencyHint: 'playback' }); } catch (e) {
+          tempAudioCtx = new AudioContextClass();
+        }
+      }
+
+      let decodedAudio = null;
+      try {
+        decodedAudio = await new Promise((resolve, reject) => {
+          let resolved = false;
+          const ok = (r) => { if (!resolved) { resolved = true; resolve(r); } };
+          const ng = (e) => { if (!resolved) { resolved = true; reject(e || new Error('音声データの展開に失敗しました。')); } };
+          try {
+            const p = tempAudioCtx.decodeAudioData(fileBuffer, ok, ng);
+            if (p && typeof p.then === 'function') p.then(ok).catch(ng);
+          } catch (syncErr) { ng(syncErr); }
+        });
+      } finally {
+        clearInterval(decodeTimer);
+        fileBuffer = null;
+        try { tempAudioCtx.close(); } catch (e) {}
+      }
+
+      const origDuration = decodedAudio.duration;
+      const startSec = (options.trimActive && options.trimEnd > options.trimStart)
+        ? Math.max(0, Math.min(options.trimStart, origDuration)) : 0;
+      const endSec = (options.trimActive && options.trimEnd > options.trimStart)
+        ? Math.min(origDuration, Math.max(startSec + 0.1, options.trimEnd)) : origDuration;
+      const finalDuration = Math.max(0.1, endSec - startSec);
+      const kbps = calculateBitrate(finalDuration, options.selectedMode, options.customTargetMb);
+
+      onProgress(22, `MP3(${kbps}kbps)に圧縮中...`);
+
+      const encoder = new StreamingMp3Encoder(targetSampleRate, kbps, profile);
+      await encoder.init();
+
+      try {
+        // Stream small slices out of AudioBuffer so we NEVER allocate a second full-length Int16Array
+        const srcRate = decodedAudio.sampleRate;
+        const startSample = Math.floor(startSec * srcRate);
+        const endSample = Math.min(decodedAudio.length, Math.ceil(endSec * srcRate));
+        const totalSrcSamples = Math.max(1, endSample - startSample);
+        const resampler = new StreamingResampler(srcRate, targetSampleRate, 0, totalSrcSamples / srcRate, profile.pcmChunkFrames);
+
+        const ch0Full = decodedAudio.getChannelData(0);
+        const ch1Full = decodedAudio.numberOfChannels > 1 ? decodedAudio.getChannelData(1) : null;
+        const block = 65536;
+        let offset = startSample;
+
+        while (offset < endSample) {
+          const end = Math.min(offset + block, endSample);
+          const len = end - offset;
+          resampler.pushChannels(
+            ch0Full.subarray(offset, end),
+            ch1Full ? ch1Full.subarray(offset, end) : null,
+            len
+          );
+          while (resampler.readyChunks.length > 0) {
+            await encoder.pushPcm(resampler.readyChunks.shift(), loadMonitor);
+          }
+          offset = end;
+
+          const pct = 22 + Math.floor(((offset - startSample) / totalSrcSamples) * 75);
+          const throttleMsg = loadMonitor.throttled ? ' [負荷調整中]' : '';
+          onProgress(pct, `MP3(${kbps}kbps)に圧縮中...${throttleMsg}`);
+          await loadMonitor.maybeYield();
+        }
+
+        // Release decodedAudio reference before finalizing
+        decodedAudio = null;
+        resampler.flush();
+        while (resampler.readyChunks.length > 0) {
+          await encoder.pushPcm(resampler.readyChunks.shift(), loadMonitor);
+        }
+
+        onProgress(98, 'MP3ファイルを仕上げ中...');
+        const blob = await encoder.finish();
+        return { blob, engine: 'audiocontext-stream' };
+      } catch (err) {
+        encoder.abort();
+        throw err;
+      }
     }
 
     function handleFilesSelect(filesList) {
@@ -1489,11 +3222,11 @@
       if (selectedFiles.length === 0) return;
 
       revokeConvertedResults();
+      releasePreviewAudio();
       resultContainer.style.display = 'none';
       batchResultContainer.style.display = 'none';
       batchResultList.innerHTML = '';
       progressContainer.style.display = 'none';
-      pausePreview();
 
       if (selectedFiles.length === 1) {
         selectedFile = selectedFiles[0];
@@ -1510,7 +3243,7 @@
           URL.revokeObjectURL(selectedFileBlobUrl);
         }
         selectedFileBlobUrl = URL.createObjectURL(selectedFile);
-        previewAudio.src = selectedFileBlobUrl;
+        // Do NOT eagerly assign previewAudio.src here so mobile browsers don't preload 100MB+ audio into RAM
 
         audioDuration = 0;
         fileDuration.textContent = '解析中...';
@@ -1568,263 +3301,91 @@
     }
 
     async function encodeSingleAudioFile(file, options, onProgress) {
-      onProgress(2, 'ファイルを読み込み中...');
+      const profile = getDeviceProfile();
+      const loadMonitor = new AdaptiveLoadMonitor(profile);
+      onProgress(1, 'ファイル形式を解析中...');
 
-      // 1. Read file into ArrayBuffer
-      let fileBuffer = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onprogress = (e) => {
-          if (e.lengthComputable && e.total > 0) {
-            const p = Math.min(10, Math.floor((e.loaded / e.total) * 10));
-            onProgress(p, 'ファイルを読み込み中...');
-          }
-        };
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = () => reject(reader.error);
-        reader.readAsArrayBuffer(file);
-      });
+      let result = null;
 
-      // 2. Fast Native Decode with continuous smooth animation
-      onProgress(10, '音声波形を展開中...');
-      let decodeElapsedSec = 0;
-      let currentProgress = 10;
-      const decodeTimer = setInterval(() => {
-        decodeElapsedSec += 0.5;
-        if (currentProgress < 17) {
-          const delta = (17.5 - currentProgress) * 0.08;
-          currentProgress = Math.min(17, currentProgress + Math.max(0.05, delta));
-          const roundedPct = Math.floor(currentProgress);
-          const notice = decodeElapsedSec > 4 ? ' (大容量データを処理中...)' : '';
-          onProgress(roundedPct, `音声波形を展開中...${notice}`);
-        }
-      }, 500);
-
-      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-      const tempAudioCtx = new AudioContextClass();
-
-      let decodedAudio = null;
+      // Path 1: WAV Direct Streaming (Zero decodeAudioData, ~5MB RAM)
       try {
-        decodedAudio = await new Promise((resolve, reject) => {
-          let resolved = false;
-          const onSuccess = (result) => {
-            if (!resolved) {
-              resolved = true;
-              resolve(result);
-            }
-          };
-          const onError = (err) => {
-            if (!resolved) {
-              resolved = true;
-              reject(err || new Error('音声データの展開に失敗しました。'));
-            }
-          };
-          try {
-            const p = tempAudioCtx.decodeAudioData(fileBuffer, onSuccess, onError);
-            if (p && typeof p.then === 'function') {
-              p.then(onSuccess).catch(onError);
-            }
-          } catch (syncErr) {
-            onError(syncErr);
-          }
-        });
-      } finally {
-        clearInterval(decodeTimer);
-        fileBuffer = null;
-        try { tempAudioCtx.close(); } catch (e) {}
+        const wavInfo = await parseWavHeader(file);
+        if (wavInfo) {
+          result = await streamEncodeWav(file, wavInfo, options, profile, loadMonitor, onProgress);
+        }
+      } catch (wavErr) {
+        console.warn('WAV streaming failed, falling back:', wavErr);
       }
 
-      onProgress(17, '16kHzモノラルに高速変換中...');
-
-      // 3. Time-sliced direct Int16 downsampling in isolated scope so AudioBuffer is GC-eligible immediately
-      const targetSampleRate = 16000;
-      const origDuration = decodedAudio.duration;
-      let startSec = 0;
-      let endSec = origDuration;
-
-      if (options.trimActive && options.trimEnd > options.trimStart) {
-        startSec = Math.max(0, Math.min(options.trimStart, origDuration));
-        endSec = Math.min(origDuration, Math.max(startSec + 0.1, options.trimEnd));
+      // Path 2: MP4 / M4A / MOV Lightweight Parser + WebCodecs Streaming (~20MB RAM)
+      if (!result) {
+        try {
+          const mp4Track = await parseMp4AudioTrack(file);
+          if (mp4Track) {
+            result = await streamEncodeMp4WebCodecs(file, mp4Track, options, profile, loadMonitor, onProgress);
+          }
+        } catch (mp4Err) {
+          console.warn('MP4 WebCodecs streaming failed, falling back:', mp4Err);
+        }
       }
 
-      const downsampled = await downsampleToInt16Mono(decodedAudio, targetSampleRate, startSec, endSec, onProgress);
-      let int16Data = downsampled.int16Data;
-      const finalDuration = downsampled.finalDuration;
+      // Path 3: MP3 Streaming (WebCodecs first, then frame-aligned chunked decode; ~20-40MB RAM)
+      if (!result) {
+        let mp3Info = null;
+        try {
+          mp3Info = await inspectMp3File(file);
+        } catch (e) {}
 
-      // Release massive PCM AudioBuffer and yield once so browser GC can reclaim memory before spawning Workers
-      decodedAudio = null;
-      await yieldToUI();
+        if (mp3Info) {
+          const probedDur = await probeAudioDuration(file);
+          const totalDuration = (probedDur > 0) ? probedDur : (mp3Info.estDuration > 0 ? mp3Info.estDuration : 5400);
 
-      // 4. Adaptive Parallel MP3 Encoding (Zero-copy Transferable input & output)
-      const kbps = calculateBitrate(finalDuration, options.selectedMode, options.customTargetMb);
-      const totalSamples = int16Data.length;
-      const numWorkers = getOptimalWorkerCount(totalSamples);
-
-      onProgress(22, `MP3(${kbps}kbps${numWorkers > 1 ? `, ${numWorkers}並列` : ''})に圧縮中...`);
-
-      return new Promise((resolve, reject) => {
-        let workerSuccess = false;
-        const workerUrl = window.Worker ? getEncoderWorkerUrl() : null;
-
-        if (workerUrl) {
-          try {
-            const frameSize = 1152;
-            const totalFrames = Math.ceil(totalSamples / frameSize);
-            const framesPerWorker = Math.ceil(totalFrames / numWorkers);
-
-            // Build exact non-empty ranges
-            const ranges = [];
-            for (let w = 0; w < numWorkers; w++) {
-              const startSample = w * framesPerWorker * frameSize;
-              const endSample = Math.min((w + 1) * framesPerWorker * frameSize, totalSamples);
-              if (endSample > startSample) {
-                ranges.push({ startSample, endSample });
-              }
-            }
-
-            const activeCount = ranges.length;
-            const workerResults = new Array(activeCount);
-            let completedWorkers = 0;
-            const processedPerWorker = new Array(activeCount).fill(0);
-            const workers = new Array(activeCount);
-            let failed = false;
-
-            // Create all workers first so initialization errors fall back cleanly before detaching buffer
-            for (let w = 0; w < activeCount; w++) {
-              workers[w] = new Worker(workerUrl);
-            }
-
-            for (let w = 0; w < activeCount; w++) {
-              const worker = workers[w];
-              const { startSample, endSample } = ranges[w];
-
-              // Zero-copy transfer when single worker; slice only when splitting across multiple workers
-              const transferBuffer = (activeCount === 1)
-                ? int16Data.buffer
-                : int16Data.slice(startSample, endSample).buffer;
-
-              worker.onmessage = function(ev) {
-                if (failed) return;
-                if (ev.data.type === 'progress') {
-                  processedPerWorker[ev.data.workerIndex] = ev.data.processed;
-                  let totalDone = 0;
-                  for (let k = 0; k < activeCount; k++) totalDone += processedPerWorker[k];
-                  const pct = Math.floor(22 + (totalDone / totalSamples) * 77);
-                  onProgress(pct, `MP3(${kbps}kbps)に圧縮中...`);
-                } else if (ev.data.type === 'complete') {
-                  const idx = ev.data.workerIndex;
-                  workerResults[idx] = ev.data.mp3Buffer;
-                  // Immediately terminate finished worker to free its V8 heap
-                  if (workers[idx]) {
-                    workers[idx].terminate();
-                    workers[idx] = null;
-                  }
-                  completedWorkers++;
-
-                  if (completedWorkers === activeCount) {
-                    finishEncoding(workerResults);
-                    workerResults.length = 0;
-                  }
-                }
-              };
-
-              worker.onerror = function(err) {
-                if (failed) return;
-                failed = true;
-                console.warn('Worker error:', err);
-                for (let k = 0; k < activeCount; k++) {
-                  if (workers[k]) {
-                    workers[k].terminate();
-                    workers[k] = null;
-                  }
-                }
-                if (int16Data && int16Data.buffer && int16Data.buffer.byteLength > 0) {
-                  fallbackMainThread();
-                } else {
-                  reject(new Error('音声エンコード中にメモリまたはワーカーエラーが発生しました。'));
-                }
-              };
-
-              worker.postMessage({
-                workerIndex: w,
-                pcmBuffer: transferBuffer,
-                sampleRate: targetSampleRate,
-                kbps: kbps
-              }, [transferBuffer]);
-            }
-
-            // Release main-thread Int16Array reference immediately after dispatching chunks
-            int16Data = null;
-            workerSuccess = true;
-          } catch (wErr) {
-            console.warn('Worker init failed, fallback:', wErr);
-          }
-        }
-
-        if (!workerSuccess) {
-          fallbackMainThread();
-        }
-
-        function fallbackMainThread() {
-          if (typeof lamejs === 'undefined') {
-            reject(new Error('MP3エンコーダーの読み込みに失敗しました。ページを再読み込みしてください。'));
-            return;
-          }
-          const mp3Encoder = new lamejs.Mp3Encoder(1, targetSampleRate, kbps);
-          const mp3Data = [];
-          const chunkSize = 1152 * 16;
-          const totalLen = int16Data.length;
-          let offset = 0;
-
-          function encodeTimeSlice() {
-            const sliceStart = performance.now();
-            // Keep each slice <= 12ms so mobile UI stays smooth
-            while (offset < totalLen && (performance.now() - sliceStart < 12)) {
-              const end = Math.min(offset + chunkSize, totalLen);
-              const slice = int16Data.subarray(offset, end);
-              const mp3buf = mp3Encoder.encodeBuffer(slice);
-              if (mp3buf.length > 0) mp3Data.push(mp3buf);
-              offset = end;
-            }
-
-            const pct = Math.floor(22 + (offset / totalLen) * 77);
-            onProgress(pct, `MP3(${kbps}kbps)に圧縮中...`);
-
-            if (offset < totalLen) {
-              setTimeout(encodeTimeSlice, 0);
-            } else {
-              const finalBuf = mp3Encoder.flush();
-              if (finalBuf.length > 0) mp3Data.push(finalBuf);
-              int16Data = null;
-              finishEncoding(mp3Data);
+          if (!options._forceMp3Chunk) {
+            try {
+              result = await streamEncodeMp3WebCodecs(file, mp3Info, totalDuration, options, profile, loadMonitor, onProgress);
+            } catch (mp3WcErr) {
+              console.warn('MP3 WebCodecs streaming failed, switching to chunked MP3:', mp3WcErr);
             }
           }
 
-          encodeTimeSlice();
+          if (!result) {
+            try {
+              result = await streamEncodeMp3Chunked(file, mp3Info, totalDuration, options, profile, loadMonitor, onProgress);
+            } catch (mp3ChunkErr) {
+              console.warn('MP3 chunked streaming failed, falling back to AudioContext:', mp3ChunkErr);
+            }
+          }
         }
+      }
 
-        function finishEncoding(mp3Parts) {
-          const blob = new Blob(mp3Parts, { type: 'audio/mp3' });
-          const origBase = file.name.replace(/\.[^/.]+$/, "");
-          const outFileName = options.trimActive ? `${origBase}_trimmed.mp3` : `${origBase}_compressed.mp3`;
-          const url = URL.createObjectURL(blob);
-          resolve({
-            file: file,
-            blob: blob,
-            fileName: outFileName,
-            size: blob.size,
-            url: url
-          });
-        }
-      });
+      // Path 4: Universal Safe Fallback (Low-Memory AudioContext + Streaming PCM Encoder)
+      if (!result) {
+        result = await fallbackEncodeAudioContext(file, options, profile, loadMonitor, onProgress);
+      }
+
+      const origBase = file.name.replace(/\.[^/.]+$/, "");
+      const outFileName = options.trimActive ? `${origBase}_trimmed.mp3` : `${origBase}_compressed.mp3`;
+      const url = URL.createObjectURL(result.blob);
+      return {
+        file: file,
+        blob: result.blob,
+        fileName: outFileName,
+        size: result.blob.size,
+        url: url,
+        engine: result.engine
+      };
     }
 
     async function startConversion() {
       if (!selectedFiles || selectedFiles.length === 0) return;
 
-      pausePreview();
+      // Release preview audio media buffer and acquire WakeLock (prevents Android LMK kill on screen-off)
+      releasePreviewAudio();
       revokeConvertedResults();
+      await acquireWakeLock();
       btnConvert.disabled = true;
       progressContainer.style.display = 'block';
+      progressContainer.classList.add('is-converting');
       resultContainer.style.display = 'none';
       batchResultContainer.style.display = 'none';
       batchResultList.innerHTML = '';
@@ -1834,7 +3395,7 @@
       updateProgressUI(0, '初期化中...', true);
 
       try {
-        if (!lameJsSource) {
+        if (!lameJsSource && !cachedWorkerUrl) {
           try {
             lameJsSource = await (await fetch('lame.min.js')).text();
           } catch (e) {
@@ -1870,6 +3431,10 @@
             addBatchResultItem(res, fileIndex);
             batchResultContainer.style.display = 'block';
             batchTotalSavedLabel.textContent = `${convertedResults.length}件`;
+            // Brief GC cooldown between batch items to prevent memory spikes on mobile
+            if (i + 1 < totalFiles) {
+              await new Promise(r => setTimeout(r, 120));
+            }
           }
         }
 
@@ -1900,6 +3465,9 @@
         progressBar.classList.add('error');
         btnConvert.disabled = false;
         alert('変換中にエラーが発生しました: ' + err.message);
+      } finally {
+        progressContainer.classList.remove('is-converting');
+        releaseWakeLock();
       }
     }
 
